@@ -121,7 +121,7 @@ def identification(servo: Servo) -> list[Tape]:
     top speed both ways separate Coulomb from viscous, and moves across the whole travel expose gravity. The chirp adds
     broadband content but stops at command_rate / 50 (2 Hz at 100 Hz commands): between commands moteus integrates a
     constant velocity, so a faster chirp swings the PD torque inside every interval and the rows stop obeying J qdd = tau
-    (measured: a 5.7 Hz chirp read a geared JMC's inertia +50 %, 2 Hz read it -3 %).
+    (measured: a 5.7 Hz chirp read a geared servo's inertia +50 %, 2 Hz read it -3 %).
     """
 
     envelope = servo.envelope

@@ -1,6 +1,6 @@
-"""A hidden five-bar for the sim: a bench linkage (two geared 10:1 servos, a closed coupler loop) under ``ArmSim``.
+"""A hidden five-bar for the sim: a test linkage (two geared 10:1 servos, a closed coupler loop) under ``ArmSim``.
 
-The links are ``models/five_bar.xml``, generated once from the bench's own scene (L1 0.225, L2 0.228, C1 0.070, C2 0.122,
+The links are ``models/five_bar.xml``, generated once from a test rig's scene (L1 0.225, L2 0.228, C1 0.070, C2 0.122,
 elbow 0.065 m and a 1.39 kg payload disc) with its motors removed and the ``connect`` closure kept. ``joint_j2`` (the upper
 arm, the proximal motor) and ``joint_c1`` (the crank that drives the distal link) are actuated; ``joint_j3`` and ``joint_c2``
 are passive. Home is the fixture's ``home`` keyframe (see its provenance comment).
@@ -12,7 +12,7 @@ specific product. The payload added at ``site_ee`` is what the robot does not kn
 The as-found ("factory") controller: gains at wn = 10 rad/s, zeta = 0.5 on ``ArmSim.model_inertia``, plus a gravity
 feed-forward from the nominal model (value and slope at home, locked partner). WHY the gravity term: a closed chain runs without
 the model feed-forward (``ArmSim.model_feedforward_active``), and at wn 10 the links alone sag each motor 0.25-0.3 rad - the
-whole tuning travel - where the bench's own command path feeds gravity forward.
+whole tuning travel - where a real command path feeds gravity forward.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from .mujoco_arm import HOME_KEY, ArmSim, JointTruth
 FIXTURE = Path(__file__).resolve().parents[1] / "models" / "five_bar.xml"
 JOINTS = ("joint_j2", "joint_c1")
 PASSIVE = ("joint_j3", "joint_c2")
-PAYLOAD_SITE = "site_ee"  # the end of L2, where the bench's payload disc hangs
+PAYLOAD_SITE = "site_ee"  # the end of L2, where a payload disc hangs
 GEAR_RATIO = 10.0
 # The geared servo both motors are: illustrative round numbers, not a measured product
 SERVO_PART = "geared servo, 10:1 planetary"

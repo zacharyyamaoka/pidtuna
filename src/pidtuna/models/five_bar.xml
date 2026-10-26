@@ -1,8 +1,8 @@
-<!-- GENERATED, do not edit: a measured bench five-bar's coupled scene, written for pidtuna. Changes from the scene builder's
+<!-- GENERATED, do not edit: a five-bar's coupled scene, written for pidtuna. Changes from the scene builder's
      output: the <actuator> block (motors on joint_j2 / joint_c1) is removed - ArmSim applies the joint torques itself - and
      keyframe 'home' is added: the end effector at plane (0.32, 0.40) m (elbow-up inverse kinematics, the loop closed), the
-     point nearest the bench's park pose where either motor can travel 0.3 rad with the other locked, j2 stays under the
-     bench's 112.5 deg ceiling and the coupler stays >= 30 mm from a fold. -->
+     point nearest the park pose where either motor can travel 0.3 rad with the other locked, j2 stays under the
+     112.5 deg ceiling and the coupler stays >= 30 mm from a fold. -->
 <mujoco model="five_bar_coupled">
   <compiler angle="radian" autolimits="true"/>
   <option timestep="0.0005" integrator="implicitfast"
@@ -20,7 +20,7 @@
     <material name="backdrop" texture="backdrop_grid" texrepeat="14 14"/>
   </asset>
   <worldbody>
-    <!-- Camera on the +y side: the view then shares the bench camera's
+    <!-- Camera on the +y side: the view then shares the original camera's
          handedness (plane x-hat appears to the LEFT), so sim and real
          videos read the same way side by side. -->
     <light pos="-0.4 1.4 0.6" dir="0.25 -0.7 -0.35" diffuse="0.7 0.7 0.7"/>

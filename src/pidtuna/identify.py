@@ -70,7 +70,7 @@ def interval_mean_torque(trace: Trace, qd: np.ndarray, qdd: np.ndarray, *, sampl
     interval Delta. A reply sampled at fraction ``sample_phase`` of it (0 = right after the new command latched) differs
     from the interval's mean by kp (qd - qd_ref)(p - 1/2) Delta + kp qdd (p^2/2 - 1/6) Delta^2 + kd qdd (p - 1/2) Delta.
     WHY it matters (found in sim): regressing on a latch-time sample reads kd Delta / 2 + kp Delta^2 / 6 as
-    inertia - +40 % on a JMC at 100 Hz rows. 0.5 is the agnostic default (no correction); a sim that logs at the latch is 0.
+    inertia - +40 % on a geared servo at 100 Hz rows. 0.5 is the agnostic default (no correction); a sim that logs at the latch is 0.
 
     ``torque_delay_s`` is the other half: an effective delay delta between the state a row logs and the state its torque was
     computed from, so the closed-loop PD terms leak into the regression as J - kd.delta and b - kp.delta. WHY (a real geared
@@ -99,7 +99,7 @@ def rows_of(
             continue
         qd, qdd = smooth_derivatives(window.t, window.q, window_s=DERIVATIVE_WINDOW_S)
         # WHY a row is kept only if its whole derivative window is moving (measured): a stick at a reversal is a kink
-        # in velocity, and a 110 ms polynomial straddling it smears qdd - on a JMC that read +44 % inertia and +48 % viscous
+        # in velocity, and a 110 ms polynomial straddling it smears qdd - on a geared servo that read +44 % inertia and +48 % viscous
         slow = np.abs(qd) < max(MIN_SPEED_RAD_S, band_rad_s)
         near_slow = np.convolve(slow.astype(float), np.ones(2 * _half_rows(window.t) + 1), mode="same") > 0
         keep = ~near_slow & (np.abs(window.tau_nm) < SATURATED_FRACTION * trace.torque_cap_nm)

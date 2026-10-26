@@ -11,7 +11,7 @@ standalone, no assets.
 (3 kg) > `axis_z` (1.2 kg, vertical, gravity along it) > a 1.5 kg `tool_body` with site `tool`. qpos 0 is mid-travel, contacts
 are off, the slides have no range (the travel guard is the stop). Truths in `plants/gantry_truths.py`.
 
-`five_bar.xml` - generated once from a measured bench five-bar's scene; its provenance comment says what changed: the
+`five_bar.xml` - generated once from a five-bar test scene; its provenance comment says what changed: the
 `<actuator>` motors removed (ArmSim applies `joint_j2` / `joint_c1` torques) and a `home` keyframe added, assembled (the
 `connect` closure is kept as built; ArmSim stiffens it). Truths in `plants/five_bar_truths.py`.
 

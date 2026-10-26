@@ -57,7 +57,7 @@ FRICTION_SOLREF = (0.002, 1.0)
 # WHY noslip: even a stiff soft constraint creeps (1-2 mrad per 0.5 s measured on a wrist hold); the noslip pass makes a
 # stuck joint stay stuck, which is what the stop-error gates and the Coulomb identification assume.
 NOSLIP_ITERATIONS = 5
-# WHY stiff loop closures (measured on the five-bar): at the bench scene's own solimp (0.99, 0.999) the constraint's
+# WHY stiff loop closures (measured on the five-bar): at the source scene's own solimp (0.99, 0.999) the constraint's
 # regularisation made the crank's initial response to a torque read 18 % lighter than the rigid linkage's (j2 2.6 %); at
 # (0.9999, 0.99999) both are within 0.3 % and the loop stays closed to ~10 um through a 0.25 rad move.
 CLOSURE_SOLREF = (0.002, 1.0)

@@ -94,7 +94,7 @@ def describe(ff: Feedforward, model: PlantModel) -> str:
 def cost(candidate: Score, reference: Score, goal: Goal) -> float:
     """Stop p90 and tracking RMS, each over the reference's - but never over less than a floor.
 
-    WHY floors (a near-frictionless GIM in sim): with stops of a few tenths of a mrad, noise-level differences read
+    WHY floors (a near-frictionless quasi-direct drive in sim): with stops of a few tenths of a mrad, noise-level differences read
     as 50 % wins and a useless 2.5 mN.m feed-forward got picked. A stop at 10 % of its allocation is as good as any smaller one.
     """
 
@@ -282,7 +282,7 @@ def tune(servo: Servo, plant: Plant, goal: Goal | None = None, *, log: Log = _qu
     chirp = next(tape for tape in tapes.identification(servo) if tape.kind == "chirp")
     low, high = servo.envelope.gain_scale_range
     soft_kd, stiff_kd = max(low, DELAY_KD_SCALES[0]), min(high, DELAY_KD_SCALES[1])
-    # WHY an anchor before each chirp: a chirp plays around wherever the joint is, and a geared JMC walked ~41 mrad per relative
+    # WHY an anchor before each chirp: a chirp plays around wherever the joint is, and a geared servo walked ~41 mrad per relative
     # repeat; a no-motion waypoint tape first moves it to the absolute origin
     anchor = Tape("origin anchor", "waypoints", legs=((0.0, 0.3, 0.3),), motion_class="anchor")
     probes = [(chirp, Controller(baseline.gains.scaled(1.0, scale), label=f"delay probe kd x{scale:g}")) for scale in (soft_kd, stiff_kd)]

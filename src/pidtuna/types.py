@@ -5,7 +5,7 @@ Units are the joint's OUTPUT frame in SI: rad, rad/s, N.m; kp N.m/rad, kd N.m.s/
 (``Servo.axis == "linear"``), m, m/s, N; kp N/m, kd N.s/m (every "mrad" then reads "mm", every "N.m" reads "N"). Moteus stores its
 gains per revolution, so ``Gains.from_moteus`` / ``to_moteus`` are the only place a 2 pi appears.
 
-WHY a servo, not a catalog part: a part is the catalog black box ("JMC 60ASM200 + 10:1") and never carries instance facts
+WHY a servo, not a catalog part: a part is the catalog black box ("a 60 mm servo + 10:1") and never carries instance facts
 (bus id, gains). The tuner needs both, so a ``Servo`` is one installed unit: the part it is, where it is, the gains it has now
 and the envelope it may move in. ``config.servo_from_component`` builds one from a deployment record's component.
 """
@@ -322,7 +322,7 @@ class Goal:
     today's controller. ``gain_margin``: deploy kp at most 1/margin of the kp where ringing started (2 = Ziegler-Nichols'
     half, a 6 dB gain margin). ``tracking_slack``: a pick may track at most this much worse than the as-found controller
     (10 %). ``ringing_mrad``: None = 3x the joint's own hold noise, so the threshold travels between
-    a 0.04 mrad GIM and a 30 mrad JMC.
+    a 0.04 mrad quasi-direct drive and a 30 mrad geared servo.
     """
 
     stop_allocation_mrad: float | None = None
