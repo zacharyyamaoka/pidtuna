@@ -82,9 +82,9 @@ def single_axis_setup(name: str):
         servo, truth = demo_joint("lever", gain_scale_range=VIRTUAL_GUARD)
         # what CAD + datasheet give (literals - the description never reads the hidden Truth): the lever and hub without the cable and
         # bracket, the gearbox datasheet's friction, CAD gravity
-        nominal = PlantModel(inertia_kg_m2=0.104, viscous_nm_s_rad=0.05, coulomb_nm=0.5, gravity_sin_nm=4.0, source="CAD + datasheet")
+        nominal = PlantModel(inertia_kg_m2=0.104, viscous_nm_s_rad=0.05, coulomb_nm=0.5, gravity_sin_nm=3.8, source="CAD + datasheet")
         loop = configured_loop(truth, servo, nominal)
-        title, unit, description = "Actuator on a lever", "mrad", "JMC 60ASM200 + 10:1 driving a 0.12 kg·m² lever with 4.1 N·m of gravity"
+        title, unit, description = "Actuator on a lever", "mrad", "a geared servo (10:1) driving a 0.12 kg·m² lever with 4 N·m of gravity"
     elif name == "conveyor":
         from pidtuna.plants.conveyor_truths import BELT_KG, NOMINAL_KG, conveyor
 
@@ -98,7 +98,7 @@ def single_axis_setup(name: str):
 
 
 def single_axis(name: str, log=lambda _: None) -> tuple[dict, dict]:
-    """A lever (a gravity-loaded JMC joint) or a conveyor belt: ServoSim, the description's model, three controllers."""
+    """A lever (a gravity-loaded geared joint) or a conveyor belt: ServoSim, the description's model, three controllers."""
 
     servo, truth, nominal, loop, title, unit, description = single_axis_setup(name)
     analytic, info = analytic_controller(nominal, loop, GOAL)

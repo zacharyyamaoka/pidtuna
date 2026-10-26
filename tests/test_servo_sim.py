@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -115,7 +116,8 @@ def test_second_order_overshoot_matches_the_damping_ratio():
 
 
 def test_stop_error_stays_in_the_friction_band_and_is_not_zero():
-    servo, truth = demo_joint("geared")
+    servo, truth = demo_joint("lever")
+    truth = replace(truth, gravity_sin_nm=0.0)  # the band is friction's: gravity's sag under a PD is a different offset
     sim = ServoSim(servo, truth)
     kp = servo.gains.kp
     quantum_mrad = 1e3 * TAU / truth.encoder_counts_per_output_rev
@@ -130,8 +132,9 @@ def test_stop_error_stays_in_the_friction_band_and_is_not_zero():
     assert float(np.median(np.abs(errors))) > 0.10 * 1e3 * truth.coulomb_nm / kp  # sticking is real, not zero
 
 
-def test_coulomb_feedforward_lowers_stop_error_on_a_jmc():
-    servo, truth = demo_joint("geared")
+def test_coulomb_feedforward_lowers_stop_error_on_a_geared_joint():
+    servo, truth = demo_joint("lever")
+    truth = replace(truth, gravity_sin_nm=0.0)  # friction's term: unfed gravity's sag would swamp what a Coulomb term moves
     sim = ServoSim(servo, truth)
     plain, boosted = [], []
     boosted_controller = Controller(servo.gains, Feedforward(coulomb_nm=0.5 * truth.coulomb_nm), label="coulomb 0.5")
@@ -142,9 +145,9 @@ def test_coulomb_feedforward_lowers_stop_error_on_a_jmc():
 
 
 def test_refuses_what_the_envelope_or_gain_bounds_forbid():
-    servo, truth = demo_joint("geared")
+    servo, truth = demo_joint("lever")
     sim = ServoSim(servo, truth)
-    too_fast = Tape("too-fast", "waypoints", legs=((0.4, 0.2, 0.5),))  # 1.875 * 0.4 / 0.2 = 3.75 rad/s > 3.0
+    too_fast = Tape("too-fast", "waypoints", legs=((0.4, 0.2, 0.5),))  # 1.875 * 0.4 / 0.2 = 3.75 rad/s > 2.0
     with pytest.raises(ValueError, match="^refused: .*peak speed"):
         sim.run(too_fast, servo.as_found)
     too_far = Tape("too-far", "waypoints", legs=((0.9, 2.0, 0.5),))
@@ -159,7 +162,7 @@ def test_refuses_what_the_envelope_or_gain_bounds_forbid():
 
 
 def test_runner_guards_end_a_run_early():
-    servo, truth = demo_joint("geared")
+    servo, truth = demo_joint("lever")
     # a gravity load far above the torque cap: the travel guard ends the run and truncates the trace
     weak = Truth(**{**truth.__dict__, "gravity_cos_nm": 40.0})
     tape = tapes.evaluation(servo)[1]
@@ -169,17 +172,17 @@ def test_runner_guards_end_a_run_early():
 
 
 def test_same_seed_repeats_and_other_seed_differs():
-    servo, truth = demo_joint("qdd")
+    servo, truth = demo_joint("lever")
     tape = tapes.evaluation(servo)[2]
     sim = ServoSim(servo, truth, seed=3)
     first, again, other = sim.run(tape, servo.as_found), sim.run(tape, servo.as_found), sim.with_seed(4).run(tape, servo.as_found)
     np.testing.assert_array_equal(first.q, again.q)
     assert not np.array_equal(first.qd, other.qd)
-    assert first.source == "sim:qdd"
+    assert first.source == "sim:lever"
 
 
 def test_run_many_equals_run_in_order():
-    servo, truth = demo_joint("geared_load")
+    servo, truth = demo_joint("lever")
     sim = ServoSim(servo, truth, seed=2, workers=2)
     jobs = [(tape, servo.as_found) for tape in tapes.evaluation(servo, seed=1)] + [(tapes.evaluation(servo, seed=2)[0], Controller(servo.gains.scaled(1.5, 1.5)))]
     many = sim.run_many(jobs)

@@ -1,6 +1,6 @@
 """``pidtuna``: point it at a servo or an arm, walk away, come back to a proposal.
 
-    pidtuna sim lever --out /tmp/pidtuna-lever        # a simulated demo joint (lever, conveyor, geared, geared_load, qdd, ...)
+    pidtuna sim lever --out /tmp/pidtuna-lever        # a simulated demo joint (lever, conveyor)
     pidtuna arm-sim --out /tmp/pidtuna-ur5e           # every joint of a simulated UR5e, then the arm together (needs [arm])
 
 Every run writes ``proposal.json`` (schema pidtuna/proposal-1: board keys to set, host feed-forward, model, before/after on

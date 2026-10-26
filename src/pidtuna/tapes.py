@@ -227,7 +227,7 @@ def within_torque(tape: Tape, servo: Servo, model: PlantModel, *, fraction: floa
     """The tape slowed (moves stretched) and, if gravity alone is too much, shrunk until the joint can follow it on
     ``fraction`` of its cap.
 
-    WHY (the ``lever`` demo: 4.1 N.m of gravity on a 2.85 N.m cap): a tape the joint cannot follow saturates every
+    WHY (the ``lever`` demo: 4 N.m of gravity on a 3 N.m cap): a tape the joint cannot follow saturates every
     controller, and a saturation gate then rejects the very feed-forward that fixes the joint. Score controllers on motion
     the joint can make; the report says which tapes were eased.
     """

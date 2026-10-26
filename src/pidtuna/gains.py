@@ -2,7 +2,7 @@
 
 The rule: treat the joint as J qdd + b qd = tau and pick PD so the error obeys
 qdd + 2 zeta wn qd + wn^2 q = 0, i.e. kp = J wn^2 and kd = 2 zeta wn J - b. The tuner works in (wn, zeta), not raw
-(kp, kd): bandwidth and damping mean the same thing on a 6.6e-5 kg.m2 direct drive and a 0.12 kg.m2 loaded JMC, so one
+(kp, kd): bandwidth and damping mean the same thing on a 1e-4 kg.m2 direct drive and a 0.12 kg.m2 geared lever, so one
 search and one ringing rule serve every actuator.
 """
 

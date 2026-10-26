@@ -11,15 +11,36 @@ import pytest
 from pidtuna import tapes
 from pidtuna.finetune import fine_tune
 from pidtuna.identify import identify
-from pidtuna.plants.demo_joints import demo_joint, demo_joints
+from pidtuna.plants.demo_joints import STOP_ALLOCATION_MRAD, demo_joint, demo_joints
 from pidtuna.plants.servo_sim import ServoSim, Truth, from_model
 from pidtuna.score import score
 from pidtuna.tune import cost, identification_scale, tune
 from pidtuna.types import Controller, Envelope, Feedforward, Gains, Goal, Servo
 
 
+def _joint(name: str) -> tuple[Servo, Truth]:
+    """The lever, or an illustrative joint (round numbers) from another regime: ``light`` is a light geared joint on the lever's servo,
+    ``low_friction`` a quasi-direct drive (little friction, a fast current loop, no gravity to see), ``direct`` a direct drive."""
+
+    servo, truth = demo_joint("lever")
+    if name == "lever":
+        return servo, truth
+    if name == "light":
+        return replace(servo, name="light", envelope=replace(servo.envelope, travel_rad=0.5, max_speed_rad_s=3.0, origin_rad=0.0)), replace(
+            truth, inertia_kg_m2=0.005, viscous_nm_s_rad=0.12, gravity_sin_nm=0.05, link_inertia_fraction=1 - 0.002 / 0.005, backlash_rad=0.0005)
+    if name == "low_friction":
+        servo = Servo("low_friction", Gains.from_moteus(80.0, 1.0), Envelope(travel_rad=1.0, max_speed_rad_s=10.0, max_torque_nm=1.5, origin_rad=0.0), 2.0,
+                      gear_ratio=10.0)  # fmt: skip
+        return servo, Truth(inertia_kg_m2=0.001, viscous_nm_s_rad=0.004, coulomb_nm=0.04, static_nm=0.05, torque_bandwidth_hz=800.0,
+                            velocity_noise_rad_s=0.003, gear_stiffness_nm_rad=1200.0, gear_damping_nm_s_rad=0.06, link_inertia_fraction=0.4,
+                            backlash_rad=0.003)  # fmt: skip
+    servo = Servo("direct", Gains.from_moteus(20.0, 0.2), Envelope(travel_rad=1.0, max_speed_rad_s=10.0, max_torque_nm=1.5, origin_rad=2.0), 20.0, gear_ratio=1.0)
+    return servo, Truth(inertia_kg_m2=1e-4, viscous_nm_s_rad=0.002, coulomb_nm=0.04, static_nm=0.05, gravity_sin_nm=0.01, torque_bandwidth_hz=800.0,
+                        encoder_counts_per_output_rev=16384.0, velocity_noise_rad_s=0.01)  # fmt: skip
+
+
 def _identified(name: str, *, sample_phase: float = 0.0):
-    servo, truth = demo_joint(name)
+    servo, truth = _joint(name)
     plant = ServoSim(servo, truth)
     first = identify([plant.run(tape, servo.as_found) for tape in tapes.identification(servo)], sample_phase=sample_phase)
     scale = identification_scale(servo, first)
@@ -27,20 +48,20 @@ def _identified(name: str, *, sample_phase: float = 0.0):
     return identify([plant.run(tape, probe) for tape in tapes.identification(servo)], sample_phase=sample_phase), truth
 
 
-@pytest.mark.parametrize("name, inertia_tolerance", [("geared", 0.15), ("geared_load", 0.15), ("lever", 0.15), ("qdd", 0.25), ("direct_drive", 0.30)])
+@pytest.mark.parametrize("name, inertia_tolerance", [("light", 0.15), ("lever", 0.15), ("low_friction", 0.25), ("direct", 0.30)])
 def test_identification_recovers_the_hidden_joint(name, inertia_tolerance):
     model, truth = _identified(name)
     assert model.source.startswith("identified")
     assert abs(model.inertia_kg_m2 / truth.inertia_kg_m2 - 1) < inertia_tolerance
     assert abs(model.coulomb_nm / truth.coulomb_nm - 1) < 0.15
-    # WHY relative to friction: a gravity term far below the Coulomb level is weakly identifiable (geared: 0.085 vs 0.033 N.m)
+    # WHY relative to friction: a gravity term far below the Coulomb level is weakly identifiable (light: 0.10 vs 0.05 N.m)
     assert abs(model.gravity_nm - math.hypot(truth.gravity_sin_nm, truth.gravity_cos_nm)) < max(0.05, 0.15 * abs(truth.gravity_sin_nm), 0.1 * truth.coulomb_nm)
 
 
 def test_the_latch_correction_is_what_makes_inertia_right():
     # mutation of the ruler's input: read the sim's latch-time torque as if it were an interval mean (phase 0.5) - J goes wrong
-    right, truth = _identified("geared", sample_phase=0.0)
-    wrong, _ = _identified("geared", sample_phase=0.5)
+    right, truth = _identified("light", sample_phase=0.0)
+    wrong, _ = _identified("light", sample_phase=0.5)
     assert abs(right.inertia_kg_m2 / truth.inertia_kg_m2 - 1) < 0.15
     assert wrong.inertia_kg_m2 / truth.inertia_kg_m2 - 1 > 0.20
 
@@ -92,9 +113,9 @@ def test_the_sweep_stops_at_the_first_ringing_and_deploys_with_margin():
     assert result.after.ringing_mrad < 0.05
 
 
-def test_a_jmc_takes_friction_feed_forward_and_halves_its_cost():
-    servo, truth = demo_joint("geared")
-    goal = Goal(stop_allocation_mrad=3.6)
+def test_a_geared_joint_takes_friction_feed_forward_and_halves_its_cost():
+    servo, truth = demo_joint("lever")
+    goal = Goal(stop_allocation_mrad=STOP_ALLOCATION_MRAD["lever"])
     result = tune(servo, ServoSim(servo, truth), goal)
     assert not result.tuned.feedforward.is_zero and result.tuned.feedforward.coulomb_nm > 0
     assert cost(result.after, result.before, goal) < 0.5 * cost(result.before, result.before, goal)
@@ -102,8 +123,8 @@ def test_a_jmc_takes_friction_feed_forward_and_halves_its_cost():
 
 
 def test_feedback_alone_when_the_only_feed_forward_buys_nothing():
-    # a near-frictionless GIM on a plant that can send only a Coulomb term (a runner's limit): nothing for FF to fix
-    servo, truth = demo_joint("qdd")
+    # a near-frictionless quasi-direct drive on a plant that can send only a Coulomb term (a runner's limit): nothing for FF to fix
+    servo, truth = _joint("low_friction")
     truth = replace(truth, coulomb_nm=0.003, static_nm=0.003)
     plant = ServoSim(servo, truth)
     plant.feedforward_terms = frozenset({"coulomb"})
@@ -119,8 +140,8 @@ def test_tapes_stay_inside_every_envelope():
 
 
 def test_a_worn_joint_is_fine_tuned_from_its_own_logs():
-    servo, truth = demo_joint("geared")
-    goal = Goal(stop_allocation_mrad=3.6)
+    servo, truth = _joint("light")
+    goal = Goal(stop_allocation_mrad=4.0)
     commissioned = tune(servo, ServoSim(servo, truth), goal)
     worn = replace(truth, coulomb_nm=1.4 * truth.coulomb_nm, static_nm=1.4 * truth.static_nm, viscous_nm_s_rad=1.3 * truth.viscous_nm_s_rad,
                    inertia_kg_m2=1.25 * truth.inertia_kg_m2)
@@ -183,7 +204,7 @@ def test_verify_never_delivers_a_seed_the_gates_refuse():
     from pidtuna.plants.servo_sim import ServoSim
     from pidtuna.types import Controller, Feedforward
 
-    servo, truth = demo_joint("geared", gain_scale_range=(0.9, 1.1))
+    servo, truth = demo_joint("lever", gain_scale_range=(0.9, 1.1))
     seed_coulomb = round(0.9 * truth.coulomb_nm, 6)
     seed = Controller(servo.gains, Feedforward(coulomb_nm=seed_coulomb), label="analytic seed")
     plant = _RingsUnderTheSeed(ServoSim(servo, truth), seed_coulomb)

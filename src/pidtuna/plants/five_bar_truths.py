@@ -1,13 +1,13 @@
-"""A hidden five-bar for the sim: a measured bench linkage (two JMC 10:1 motors, a closed coupler loop) under ``ArmSim``.
+"""A hidden five-bar for the sim: a bench linkage (two geared 10:1 servos, a closed coupler loop) under ``ArmSim``.
 
 The links are ``models/five_bar.xml``, generated once from the bench's own scene (L1 0.225, L2 0.228, C1 0.070, C2 0.122,
 elbow 0.065 m and a 1.39 kg payload disc) with its motors removed and the ``connect`` closure kept. ``joint_j2`` (the upper
 arm, the proximal motor) and ``joint_c1`` (the crank that drives the distal link) are actuated; ``joint_j3`` and ``joint_c2``
 are passive. Home is the fixture's ``home`` keyframe (see its provenance comment).
 
-Hidden truths: rotor + gearbox armature from the datasheets (``REFLECTED_ARMATURE_KG_M2`` = (0.183 + 0.13) kg.cm2 x 10^2),
-Coulomb and viscous friction, the 200 Hz current loop and velocity noise of the JMC 10:1 demo joints (``plants/demo_joints.py``
-``geared`` / ``geared_load``). The payload added at ``site_ee`` is what the robot does not know (the 1.39 kg disc it does).
+Hidden truths: both motors are one generic geared servo (the constants below): reflected rotor + gearbox armature, Coulomb and
+viscous friction, a 250 Hz current loop and velocity noise. The joint parameters here are illustrative, not measurements of any
+specific product. The payload added at ``site_ee`` is what the robot does not know (the 1.39 kg disc it does).
 
 The as-found ("factory") controller: gains at wn = 10 rad/s, zeta = 0.5 on ``ArmSim.model_inertia``, plus a gravity
 feed-forward from the nominal model (value and slope at home, locked partner). WHY the gravity term: a closed chain runs without
@@ -30,10 +30,13 @@ FIXTURE = Path(__file__).resolve().parents[1] / "models" / "five_bar.xml"
 JOINTS = ("joint_j2", "joint_c1")
 PASSIVE = ("joint_j3", "joint_c2")
 PAYLOAD_SITE = "site_ee"  # the end of L2, where the bench's payload disc hangs
-JMC_PART = "jmc-60asm200-5-1024c"
 GEAR_RATIO = 10.0
-REFLECTED_ARMATURE_KG_M2 = (0.183e-4 + 0.13e-4) * GEAR_RATIO**2  # JMC rotor + AD60 gearbox (datasheets), input side x N^2
-GEARBOX_NOISE_RAD_S = 0.002  # plants/demo_joints.py: the JMC 10:1 joints' velocity noise
+# The geared servo both motors are: illustrative round numbers, not a measured product
+SERVO_PART = "geared servo, 10:1 planetary"
+REFLECTED_ARMATURE_KG_M2 = 0.003  # rotor + gearbox inertia, input side x N^2
+COULOMB_NM, VISCOUS_NM_S_RAD = 0.4, 0.1
+TORQUE_BANDWIDTH_HZ = 250.0
+VELOCITY_NOISE_RAD_S = 0.003
 MAX_TORQUE_NM = 10.0
 WN_RAD_S, ZETA = 10.0, 0.5
 COMMAND_RATE_HZ = 100.0
@@ -51,12 +54,9 @@ def home_rad() -> dict[str, float]:
 
 
 def _truths() -> dict[str, JointTruth]:
-    loop = dict(torque_bandwidth_hz=200.0, velocity_filter_hz=400.0, encoder_counts_per_rev=163840.0, measurement_delay_s=0.00025,
-                velocity_noise_rad_s=GEARBOX_NOISE_RAD_S)  # fmt: skip
-    return {
-        "joint_j2": JointTruth(armature_kg_m2=REFLECTED_ARMATURE_KG_M2, coulomb_nm=0.6, viscous_nm_s_rad=0.15, **loop),
-        "joint_c1": JointTruth(armature_kg_m2=REFLECTED_ARMATURE_KG_M2, coulomb_nm=0.5, viscous_nm_s_rad=0.14, **loop),
-    }
+    motor = dict(armature_kg_m2=REFLECTED_ARMATURE_KG_M2, coulomb_nm=COULOMB_NM, viscous_nm_s_rad=VISCOUS_NM_S_RAD, torque_bandwidth_hz=TORQUE_BANDWIDTH_HZ,
+                 velocity_filter_hz=400.0, encoder_counts_per_rev=163840.0, measurement_delay_s=0.00025, velocity_noise_rad_s=VELOCITY_NOISE_RAD_S)  # fmt: skip
+    return {name: JointTruth(**motor) for name in JOINTS}
 
 
 def _servos(home: dict[str, float], gains: dict[str, Gains], feedforward: dict[str, Feedforward], gain_scale_range: tuple[float, float]) -> tuple[Servo, ...]:
@@ -67,10 +67,10 @@ def _servos(home: dict[str, float], gains: dict[str, Gains], feedforward: dict[s
             envelope=Envelope(travel_rad=0.3, max_speed_rad_s=2.0, max_torque_nm=MAX_TORQUE_NM, origin_rad=home[name], gain_scale_range=gain_scale_range),
             torque_limit_nm=MAX_TORQUE_NM,
             command_rate_hz=COMMAND_RATE_HZ,
-            part=JMC_PART,
+            part=SERVO_PART,
             gear_ratio=GEAR_RATIO,
             feedforward=feedforward[name],
-            rotor_inertia_kg_m2=REFLECTED_ARMATURE_KG_M2,  # the datasheets' number; the hidden truth matches it here
+            rotor_inertia_kg_m2=REFLECTED_ARMATURE_KG_M2,  # the datasheet's number; the hidden truth matches it here
         )
         for name in JOINTS
     )

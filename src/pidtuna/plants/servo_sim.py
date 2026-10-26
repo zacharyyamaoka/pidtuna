@@ -62,8 +62,8 @@ class Truth:
     # Board and friction details a measured digital twin can carry; each is off by default, so a Truth without them integrates
     # exactly as before.
     # Friction at capture: while the joint has been slower than capture_speed for less than capture_dwell, its stick level is
-    # capture_nm (and its sliding friction is capped there) instead of the static level - a decelerating JMC keeps sliding until
-    # the PD push falls to ~0.42-0.50 N.m, then holds pushes up to its static ~0.77-0.80. A run starts at rest, dwelled.
+    # capture_nm (and its sliding friction is capped there) instead of the static level - a decelerating geared joint keeps sliding
+    # until the PD push falls to about half its static level, then holds pushes up to the static level. A run starts at rest, dwelled.
     capture_nm: float | None = None
     capture_speed_rad_s: float = 0.05
     capture_dwell_s: float = 0.0

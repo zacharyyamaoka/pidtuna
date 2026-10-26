@@ -26,13 +26,13 @@ from pidtuna.plants.servo_sim import ServoSim, Truth
 from pidtuna.tune import tune
 
 if __name__ == "__main__":  # the simulator plays tapes in a process pool
-    servo = Servo(name="elbow", gains=Gains.from_moteus(100.0, 2.0), torque_limit_nm=2.85,
-                  envelope=Envelope(travel_rad=0.5, max_speed_rad_s=3.0, max_torque_nm=2.85, origin_rad=0.0))
+    servo = Servo(name="elbow", gains=Gains.from_moteus(100.0, 2.0), torque_limit_nm=3.0,
+                  envelope=Envelope(travel_rad=0.5, max_speed_rad_s=3.0, max_torque_nm=3.0, origin_rad=0.0))
     described = PlantModel(inertia_kg_m2=0.005, viscous_nm_s_rad=0.1, coulomb_nm=0.5, gravity_sin_nm=0.3)
-    seed, _ = analytic_controller(described, LoopModel(torque_bandwidth_hz=200.0, torque_cap_nm=2.85, travel=0.5))
-    joint = ServoSim(servo, Truth(inertia_kg_m2=0.0054, viscous_nm_s_rad=0.15, coulomb_nm=0.65, static_nm=0.99,
-                                  gravity_sin_nm=0.3, torque_bandwidth_hz=200.0, velocity_noise_rad_s=0.002))
-    result = tune(servo, joint, Goal(stop_allocation_mrad=3.6), seed=seed)
+    seed, _ = analytic_controller(described, LoopModel(torque_bandwidth_hz=250.0, torque_cap_nm=3.0, travel=0.5))
+    joint = ServoSim(servo, Truth(inertia_kg_m2=0.006, viscous_nm_s_rad=0.12, coulomb_nm=0.6, static_nm=0.8,
+                                  gravity_sin_nm=0.3, torque_bandwidth_hz=250.0, velocity_noise_rad_s=0.003))
+    result = tune(servo, joint, Goal(stop_allocation_mrad=4.0), seed=seed)
     print(result.before.stop_p90_mrad, "->", result.after.stop_p90_mrad, "mrad stop p90")
     print(proposal(result)["board_set"])
 ```
@@ -44,7 +44,7 @@ if __name__ == "__main__":  # the simulator plays tapes in a process pool
 ## CLI
 
 ```bash
-pidtuna sim lever --out /tmp/pidtuna-lever           # a simulated demo joint: lever, conveyor, geared, geared_load, qdd, direct_drive, pendulum
+pidtuna sim lever --out /tmp/pidtuna-lever           # a simulated demo joint: lever, conveyor
 pidtuna sim conveyor --out /tmp/pidtuna-conveyor --guard 0.25,4
 pidtuna arm-sim --out /tmp/pidtuna-ur5e --payload 2   # every joint of a simulated UR5e, then the arm moving together (needs [arm])
 ```

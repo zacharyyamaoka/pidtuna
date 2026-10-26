@@ -243,7 +243,11 @@ def check_arm() -> list[dict]:
 
 
 def check_delay() -> list[dict]:
-    servo, truth = demo_joints()["geared"]
+    # a light geared joint (illustrative: the lever's servo and gearbox on 0.005 kg.m2): on the lever's 0.12 kg.m2 and 4 N.m of gravity a
+    # millisecond of delay barely moves J, so there would be nothing to calibrate
+    servo, truth = demo_joints()["lever"]
+    servo = replace(servo, envelope=replace(servo.envelope, travel_rad=0.5, max_speed_rad_s=3.0, origin_rad=0.0))
+    truth = replace(truth, inertia_kg_m2=0.005, viscous_nm_s_rad=0.12, gravity_sin_nm=0.05, link_inertia_fraction=1 - 0.002 / 0.005, backlash_rad=0.0005)
     chirp = next(tape for tape in tapes.identification(servo) if tape.kind == "chirp")
     rows = []
     for delay in (0.00025, 0.001, 0.003):

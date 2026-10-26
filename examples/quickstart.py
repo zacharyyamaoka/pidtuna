@@ -22,22 +22,23 @@ def main() -> None:
     servo = Servo(
         name="elbow",
         gains=Gains.from_moteus(100.0, 2.0),
-        envelope=Envelope(travel_rad=0.5, max_speed_rad_s=3.0, max_torque_nm=2.85, origin_rad=0.0),
-        torque_limit_nm=2.85,
+        envelope=Envelope(travel_rad=0.5, max_speed_rad_s=3.0, max_torque_nm=3.0, origin_rad=0.0),
+        torque_limit_nm=3.0,
         gear_ratio=10.0,
     )
-    # The hidden joint: inertia, viscous, Coulomb and breakaway friction, a little gravity, a 200 Hz current loop, velocity noise.
-    truth = Truth(inertia_kg_m2=0.0054, viscous_nm_s_rad=0.15, coulomb_nm=0.65, static_nm=0.99, gravity_sin_nm=0.3,
-                  torque_bandwidth_hz=200.0, velocity_noise_rad_s=0.002)  # fmt: skip
+    # The hidden joint (illustrative numbers): inertia, viscous, Coulomb and breakaway friction, a little gravity, a 250 Hz current
+    # loop, velocity noise.
+    truth = Truth(inertia_kg_m2=0.006, viscous_nm_s_rad=0.12, coulomb_nm=0.6, static_nm=0.8, gravity_sin_nm=0.3,
+                  torque_bandwidth_hz=250.0, velocity_noise_rad_s=0.003)  # fmt: skip
 
     # 0. The analytic start, from what the description says (CAD inertia, datasheet friction, the configured loop) - nothing moves.
     described = PlantModel(inertia_kg_m2=0.005, viscous_nm_s_rad=0.1, coulomb_nm=0.5, gravity_sin_nm=0.3, source="CAD + datasheet")
-    loop = LoopModel(delay_s=0.00025, torque_bandwidth_hz=200.0, torque_cap_nm=2.85, travel=0.5)
+    loop = LoopModel(delay_s=0.00025, torque_bandwidth_hz=250.0, torque_cap_nm=3.0, travel=0.5)
     seed, info = analytic_controller(described, loop, Goal())
     print(f"analytic start: kp {seed.gains.kp:.3g} N.m/rad, kd {seed.gains.kd:.3g} N.m.s/rad ({info['binding']})")
 
     # 1-4. Identify, sweep, refine, verify on held-out tapes - on the simulated joint.
-    result = tune(servo, ServoSim(servo, truth), Goal(stop_allocation_mrad=3.6), seed=seed)
+    result = tune(servo, ServoSim(servo, truth), Goal(stop_allocation_mrad=4.0), seed=seed)
     print(f"before: stop p90 {result.before.stop_p90_mrad:.3g} mrad, tracking {result.before.tracking_rms_mrad:.3g} mrad")
     print(f"after:  stop p90 {result.after.stop_p90_mrad:.3g} mrad, tracking {result.after.tracking_rms_mrad:.3g} mrad")
     print(f"identified J {result.model.inertia_kg_m2:.4g} kg.m2 (truth {truth.inertia_kg_m2:.4g}); controller: {result.verdict['feedforward']}")
