@@ -1,0 +1,425 @@
+"""The auto-tuner's contracts: what goes in (a servo), what comes out (a tuned controller and its proof), and the one
+seam that touches an actuator (a plant).
+
+Units are the joint's OUTPUT frame in SI: rad, rad/s, N.m; kp N.m/rad, kd N.m.s/rad, ki N.m/(rad.s) - or, on a linear axis
+(``Servo.axis == "linear"``), m, m/s, N; kp N/m, kd N.s/m (every "mrad" then reads "mm", every "N.m" reads "N"). Moteus stores its
+gains per revolution, so ``Gains.from_moteus`` / ``to_moteus`` are the only place a 2 pi appears.
+
+WHY a servo, not a catalog part: a part is the catalog black box ("JMC 60ASM200 + 10:1") and never carries instance facts
+(bus id, gains). The tuner needs both, so a ``Servo`` is one installed unit: the part it is, where it is, the gains it has now
+and the envelope it may move in. ``config.servo_from_component`` builds one from a deployment record's component.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
+from typing import Any, Protocol, runtime_checkable
+
+import numpy as np
+
+TAU = 2.0 * math.pi
+
+
+@dataclass(frozen=True)
+class Gains:
+    """PD(+I) gains at the output, SI. The tuner's default never adds an integrator (the goal is fast, responsive motion)."""
+
+    kp: float
+    kd: float
+    ki: float = 0.0
+    # moteus servo.pid_position.ilimit (N.m): the integral is held to +-ilimit. None = held only by the torque cap (the
+    # sim's behaviour before ilimit was modelled); on a board ilimit 0 switches the integrator off whatever ki is.
+    ilimit: float | None = None
+
+    def scaled(self, kp_scale: float = 1.0, kd_scale: float = 1.0) -> Gains:
+        return replace(self, kp=self.kp * kp_scale, kd=self.kd * kd_scale)
+
+    @classmethod
+    def from_moteus(cls, kp: float, kd: float, ki: float = 0.0, ilimit: float | None = None) -> Gains:
+        """Moteus ``servo.pid_position`` values (N.m/rev, N.m/(rev/s), N.m/(rev.s), ilimit N.m) at the board's output frame."""
+
+        return cls(kp=kp / TAU, kd=kd / TAU, ki=ki / TAU, ilimit=ilimit)
+
+    def to_moteus(self) -> dict[str, float]:
+        out = {"kp": self.kp * TAU, "kd": self.kd * TAU, "ki": self.ki * TAU}
+        if self.ilimit is not None:
+            out["ilimit"] = self.ilimit
+        return out
+
+    def natural_frequency(self, inertia_kg_m2: float) -> float:
+        return math.sqrt(max(self.kp, 0.0) / inertia_kg_m2)
+
+    def damping_ratio(self, inertia_kg_m2: float, viscous_nm_s_rad: float = 0.0) -> float:
+        wn = self.natural_frequency(inertia_kg_m2)
+        return (self.kd + viscous_nm_s_rad) / (2.0 * wn * inertia_kg_m2) if wn > 0 else math.inf
+
+
+def gravity_basis(q: Any, linear: bool) -> tuple[Any, Any]:
+    """(sin-like, cos-like) gravity regressors. A rotary joint's gravity is g_s sin q + g_c cos q; a LINEAR axis (a gantry's Z,
+    a belt on a slope) carries a constant force, so its basis is (0, 1) and ``gravity_cos_nm`` holds that force in N."""
+
+    q = np.asarray(q, dtype=float)
+    return (np.zeros_like(q), np.ones_like(q)) if linear else (np.sin(q), np.cos(q))
+
+
+@dataclass(frozen=True)
+class Feedforward:
+    """Torque added after the PID, from the REFERENCE (q, qd, qdd), never the measurement.
+
+    The Coulomb term is ``tau_c tanh(qd_ref / band)``, a shape a host can send with every command, so a sim pick plays on hardware.
+    Gravity and link inertia of a multi-joint arm come from the robot model one level up (``extra_nm`` on a trace), not
+    from here: a single box cannot know what it carries.
+    """
+
+    coulomb_nm: float = 0.0
+    band_rad_s: float = 0.05
+    viscous_nm_s_rad: float = 0.0
+    inertia_kg_m2: float = 0.0
+    gravity_sin_nm: float = 0.0
+    gravity_cos_nm: float = 0.0
+    linear: bool = False
+    # Cogging compensation, keyed to the rotor: + cos_nm cos(k r q) + sin_nm sin(k r q), the torque the motor must add to slide past q
+    # (a measured cogging map, sent as-is; r = rotor turns per output turn). ServoSim plays it as a host runner sends it - at the rotor
+    # angle of the PREVIOUS reply (``servo_sim.cogging_command_nm``).
+    ripple_harmonic: int = 0
+    ripple_rotor_per_output: float = 10.0
+    ripple_cos_nm: float = 0.0
+    ripple_sin_nm: float = 0.0
+    # "reply": keyed to the rotor angle of the previous reply - what a host runner can send per command. "reference": keyed to the
+    # target's rotor angle (theta_reply + N (q_target - q_reply)); in the sim it held a geared joint's stops twice as close.
+    # "firmware": the board's own cogging table (motor.cogging_dq_comp, applied every control tick at the filtered encoder angle - no
+    # reply lag); board configuration, so a config write a person approves, never a per-command field.
+    ripple_keyed_to: str = "reply"
+    # Hold friction compensation. WHY: no integrator by design - steady-state error belongs in the feed-forward model - and the
+    # Coulomb term above is keyed to the reference VELOCITY, so it is zero at every hold, exactly where stiction parks the joint.
+    # While the reference holds still the host adds hold_coulomb_nm tanh(e / hold_band_rad), e = q_target - q of the PREVIOUS reply: a
+    # sticking-band compensation (as in Panasonic MINAS A7's friction compensation) that fades inside the band.
+    hold_coulomb_nm: float = 0.0
+    hold_band_rad: float = 0.0005
+
+    def __post_init__(self) -> None:
+        # WHY refused here: a map with harmonic 0 is 0 N.m in the sim but a CONSTANT torque in a runner that evaluates cos(0)
+        if (self.ripple_cos_nm or self.ripple_sin_nm) and (self.ripple_harmonic < 1 or float(self.ripple_harmonic) != int(self.ripple_harmonic)):
+            # a whole number: a runner takes the harmonic as an integer (1.5 would play as 1 there and 1.5 here)
+            raise ValueError(f"a cogging feed-forward needs a whole harmonic >= 1, got {self.ripple_harmonic}")
+        if self.ripple_keyed_to not in ("reply", "reference", "firmware"):
+            raise ValueError(f"ripple_keyed_to is 'reply', 'reference' or 'firmware', got {self.ripple_keyed_to!r}")
+        if self.hold_coulomb_nm and not self.hold_band_rad > 0.0:
+            raise ValueError(f"a hold friction feed-forward needs a band > 0, got {self.hold_band_rad}")
+
+    def torque(self, q: Any, qd: Any, qdd: Any) -> Any:
+        """The smooth terms at a reference. The cogging map is not here: it is keyed to the board's rotor READING per command
+        (``servo_sim.cogging_command_nm``, the runner's rule) - WHY: a ripple term at n r q here would assume the rotor reads zero at
+        q = 0, a third rule that matches neither the board nor the runner."""
+
+        sin_q, cos_q = gravity_basis(q, self.linear)
+        return (
+            self.coulomb_nm * np.tanh(np.asarray(qd) / self.band_rad_s)
+            + self.viscous_nm_s_rad * np.asarray(qd)
+            + self.inertia_kg_m2 * np.asarray(qdd)
+            + self.gravity_sin_nm * sin_q
+            + self.gravity_cos_nm * cos_q
+        )
+
+    @property
+    def is_zero(self) -> bool:
+        return not any((self.coulomb_nm, self.viscous_nm_s_rad, self.inertia_kg_m2, self.gravity_sin_nm, self.gravity_cos_nm, self.ripple_cos_nm, self.ripple_sin_nm,
+                        self.hold_coulomb_nm))
+
+
+@dataclass(frozen=True)
+class Controller:
+    """What the tuner chooses: feedback gains plus the feed-forward that rides with them."""
+
+    gains: Gains
+    feedforward: Feedforward = field(default_factory=Feedforward)
+    label: str = ""
+
+
+@dataclass(frozen=True)
+class PlantModel:
+    """The joint as identified: tau = J qdd + b qd + tau_c tanh(qd / band) + g_s sin q + g_c cos q (output frame).
+
+    ``source`` says whether it was identified from motion or fell back to priors; ``ci95`` holds per-term intervals when
+    the fit could give them.
+    """
+
+    inertia_kg_m2: float
+    viscous_nm_s_rad: float
+    coulomb_nm: float
+    gravity_sin_nm: float = 0.0
+    gravity_cos_nm: float = 0.0
+    band_rad_s: float = 0.01
+    residual_nm: float = math.nan
+    condition: float = math.nan
+    rows: int = 0
+    source: str = "identified"
+    ci95: Mapping[str, tuple[float, float]] = field(default_factory=dict)
+    linear: bool = False
+
+    def feedforward(
+        self, coulomb_fraction: float = 1.0, *, band_rad_s: float = 0.05, viscous: bool = True, inertia: bool = True, gravity: bool = True
+    ) -> Feedforward:
+        """Feed-forward from this model. WHY its own band: the fit's tanh is near a sign (0.01 rad/s); a command's Coulomb
+        term is gentler (0.05 rad/s by default), so a stop is not kicked by a reference that barely moves."""
+
+        return Feedforward(
+            coulomb_nm=coulomb_fraction * self.coulomb_nm,
+            band_rad_s=band_rad_s,
+            viscous_nm_s_rad=self.viscous_nm_s_rad if viscous else 0.0,
+            inertia_kg_m2=self.inertia_kg_m2 if inertia else 0.0,
+            gravity_sin_nm=self.gravity_sin_nm if gravity else 0.0,
+            gravity_cos_nm=self.gravity_cos_nm if gravity else 0.0,
+            linear=self.linear,
+        )
+
+    @property
+    def gravity_nm(self) -> float:
+        return math.hypot(self.gravity_sin_nm, self.gravity_cos_nm)
+
+
+@dataclass(frozen=True)
+class Envelope:
+    """Everything the tuner may do to the joint. Every tape it plans stays inside; a plant refuses what does not.
+
+    ``gain_scale_range`` bounds every gain tried, relative to the servo's as-found gains (0.25-2x by default): a session never
+    strays further than that from gains known to be safe. Writing a pick widens the next one.
+    """
+
+    travel_rad: float = 0.3
+    max_speed_rad_s: float = 1.0
+    max_torque_nm: float = 1.0
+    origin_rad: float | None = None
+    gain_scale_range: tuple[float, float] = (0.25, 2.0)
+
+
+@dataclass(frozen=True)
+class Servo:
+    """One installed actuator: what it is (part, ratio), where it is (bus id), what it runs now (gains), how far it may go."""
+
+    name: str
+    gains: Gains
+    envelope: Envelope
+    torque_limit_nm: float
+    command_rate_hz: float = 100.0
+    can_id: int | None = None  # the board's id on its bus, if it has one
+    part: str | None = None
+    gear_ratio: float = 1.0
+    priors: PlantModel | None = None
+    feedforward: Feedforward = field(default_factory=Feedforward)
+    notes: tuple[str, ...] = ()
+    # "rotary" (rad, N.m) or "linear" (m, N): a gantry axis, a conveyor belt. Every "mrad" in a score is then a "mm".
+    axis: str = "rotary"
+    # SIGNED rotor turns per output turn (the board's rotor_rev against q): what target-keyed cogging needs; None = not measured
+    rotor_per_output: float | None = None
+    # the datasheet rotor + gearbox inertia reflected to the joint (J_rotor N^2; a linear axis: reflected mass, kg) - what the robot's
+    # NOMINAL model carries; None = the description does not state it (the nominal model then has none)
+    rotor_inertia_kg_m2: float | None = None
+
+    @property
+    def linear(self) -> bool:
+        return self.axis == "linear"
+
+    @property
+    def as_found(self) -> Controller:
+        return Controller(self.gains, self.feedforward, label="as found")
+
+    def gain_bounds(self) -> tuple[tuple[float, float], tuple[float, float]]:
+        low, high = self.envelope.gain_scale_range
+        return (self.gains.kp * low, self.gains.kp * high), (self.gains.kd * low, self.gains.kd * high)
+
+
+@dataclass(frozen=True)
+class Tape:
+    """One reference motion in a hardware runner's vocabulary (held waypoints, chirps), so the same tape plays in sim and on hardware.
+
+    ``waypoints``: minimum-jerk moves between held targets, ``legs`` = (target rad from the start, move s, dwell s); the tape
+    returns to its start. ``chirp``: constant speed amplitude ``speed_rad_s`` while the frequency ramps ``f0_hz`` -> ``f1_hz``
+    over ``duration_s``, then a 1 s hold. ``motion_class`` groups tapes when scoring (pickplace, cycle, jog, sweep, step, ...).
+    """
+
+    name: str
+    kind: str
+    legs: tuple[tuple[float, float, float], ...] = ()
+    speed_rad_s: float = 0.0
+    f0_hz: float = 0.0
+    f1_hz: float = 0.0
+    duration_s: float = 0.0
+    motion_class: str = ""
+
+
+@dataclass(frozen=True)
+class Trace:
+    """What came back from playing a tape: per row t, measured q/qd/torque and the reference that was commanded.
+
+    ``tau_nm`` is the torque the controller asked for (moteus reports this, not a dynamometer reading). ``tau_ff_nm`` is
+    the feed-forward part of it. Rows before ``prelude_s`` (a move to the tape's origin) are not part of the tape.
+    """
+
+    tape: Tape
+    controller: Controller
+    t: np.ndarray
+    q: np.ndarray
+    qd: np.ndarray
+    tau_nm: np.ndarray
+    q_target: np.ndarray
+    qd_target: np.ndarray
+    tau_ff_nm: np.ndarray
+    torque_cap_nm: float
+    prelude_s: float = 0.0
+    reason: str = "complete"
+    source: str = ""
+
+    @property
+    def complete(self) -> bool:
+        return self.reason.startswith("complete")
+
+    def window(self) -> Trace:
+        """The tape's own rows (prelude dropped)."""
+
+        if not len(self.t):
+            return self
+        keep = self.t - self.t[0] >= self.prelude_s
+        arrays = {name: getattr(self, name)[keep] for name in ("t", "q", "qd", "tau_nm", "q_target", "qd_target", "tau_ff_nm")}
+        return replace(self, prelude_s=0.0, **arrays)
+
+
+@dataclass(frozen=True)
+class Score:
+    """One controller on one or more tapes, in the acceptance gates' own terms.
+
+    A stop is a hold of >= 0.25 s after a move; its error is the mean of the hold's last 50 ms.
+    ``ringing_mrad`` is the worst hold's detrended oscillation (Ziegler-Nichols' instability, seen early); ``crossings`` the most
+    times the error crossed the target in one hold (a count a person can tune by, live). ``chatter_nm``
+    is the torque's high-frequency RMS (the kd buzz). ``saturation`` is the fraction of rows at the torque cap.
+    """
+
+    stop_p50_mrad: float
+    stop_p90_mrad: float
+    stop_max_mrad: float
+    stops: int
+    tracking_rms_mrad: float
+    max_error_mrad: float
+    ringing_mrad: float
+    chatter_nm: float
+    saturation: float
+    overshoot: float
+    complete: bool
+    by_class: Mapping[str, float] = field(default_factory=dict)
+    crossings: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class Goal:
+    """What 'great' means for one joint.
+
+    ``stop_allocation_mrad``: the joint's stop-accuracy budget (stop p90), or None to only beat
+    today's controller. ``gain_margin``: deploy kp at most 1/margin of the kp where ringing started (2 = Ziegler-Nichols'
+    half, a 6 dB gain margin). ``tracking_slack``: a pick may track at most this much worse than the as-found controller
+    (10 %). ``ringing_mrad``: None = 3x the joint's own hold noise, so the threshold travels between
+    a 0.04 mrad GIM and a 30 mrad JMC.
+    """
+
+    stop_allocation_mrad: float | None = None
+    damping_ratio: float = 0.8
+    gain_margin: float = 2.0
+    tracking_slack: float = 1.10
+    ringing_mrad: float | None = None
+    max_saturation: float = 0.02
+    max_chatter_fraction: float = 0.02
+    feedforward: bool = True
+    coulomb_fractions: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
+    integrator: bool = False
+    repeats: int = 2
+    stop_weight: float = 1.0
+    tracking_weight: float = 1.0
+    min_improvement: float = 0.10
+    # WHY 2 mrad: an absolute ringing ceiling - however noisy the joint, a computed threshold never exceeds it
+    ringing_cap_mrad: float = 2.0
+
+
+@runtime_checkable
+class Plant(Protocol):
+    """The only seam that moves anything: play tapes under controllers, hand back traces.
+
+    A sim plant integrates a hidden truth; a hardware plant sends tapes to a runner and reads back its logs; a log plant only
+    replays. ``run_many`` lets a plant batch (one hardware session, a process pool) - callers use ``pidtuna.plant.run_many``.
+    """
+
+    servo: Servo
+
+    def run(self, tape: Tape, controller: Controller) -> Trace: ...
+
+
+@dataclass
+class TuneResult:
+    """Everything one servo's tune produced: the pick, the proof (before/after on held-out tapes) and how it got there."""
+
+    servo: Servo
+    model: PlantModel
+    baseline: Controller
+    tuned: Controller
+    before: Score
+    after: Score
+    sweep: list[dict[str, Any]]
+    candidates: list[dict[str, Any]]
+    verdict: dict[str, Any]
+    notes: list[str] = field(default_factory=list)
+    traces: dict[str, Sequence[Trace]] = field(default_factory=dict)
+
+    @property
+    def improved(self) -> bool:
+        return self.tuned != self.baseline
+
+
+@dataclass(frozen=True)
+class Arm:
+    """A robot arm: its joints as servos, base to tip, and the nominal model the robot's own feed-forward comes from.
+
+    Each joint's ``envelope.origin_rad`` is its pose at ``home``: a joint tunes while the others hold there. The nominal
+    model knows the links (gravity, link inertia, coupling) but not the payload or the friction - those are what the boxes
+    and the deployment loop learn.
+    """
+
+    name: str
+    joints: tuple[Servo, ...]
+    model_path: str | None = None
+
+    def joint(self, name: str) -> Servo:
+        return next(servo for servo in self.joints if servo.name == name)
+
+    @property
+    def home(self) -> dict[str, float]:
+        return {servo.name: servo.envelope.origin_rad or 0.0 for servo in self.joints}
+
+
+@runtime_checkable
+class ArmPlant(Protocol):
+    """An arm the tuner can drive one joint at a time, or all together.
+
+    ``joint(name, holds)`` is a ``Plant`` for one joint: its tapes play while every other joint holds home under ``holds``,
+    and the nominal model's torque for the reference (gravity, link inertia, coupling) rides along as feed-forward - the
+    level above the box. Its traces carry the TOTAL requested torque (so identification sees the whole inertia, which the
+    feedback must handle), and its ``feedforward_terms`` are only what a box owns: {"coulomb", "viscous"}.
+    """
+
+    arm: Arm
+
+    def joint(self, name: str, *, holds: Mapping[str, Controller]) -> Plant: ...
+
+    def run_arm(self, tapes_by_joint: Mapping[str, Tape], controllers: Mapping[str, Controller]) -> dict[str, Trace]: ...
+
+
+@dataclass
+class ArmResult:
+    arm: Arm
+    joints: dict[str, TuneResult]
+    before: dict[str, Score]
+    after: dict[str, Score]
+    notes: list[str] = field(default_factory=list)
+    traces: dict[str, dict[str, Sequence[Trace]]] = field(default_factory=dict)  # "before" / "after" -> joint -> the check's runs

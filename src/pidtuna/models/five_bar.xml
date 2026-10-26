@@ -1,0 +1,88 @@
+<!-- GENERATED, do not edit: a measured bench five-bar's coupled scene, written for pidtuna. Changes from the scene builder's
+     output: the <actuator> block (motors on joint_j2 / joint_c1) is removed - ArmSim applies the joint torques itself - and
+     keyframe 'home' is added: the end effector at plane (0.32, 0.40) m (elbow-up inverse kinematics, the loop closed), the
+     point nearest the bench's park pose where either motor can travel 0.3 rad with the other locked, j2 stays under the
+     bench's 112.5 deg ceiling and the coupler stays >= 30 mm from a fold. -->
+<mujoco model="five_bar_coupled">
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.0005" integrator="implicitfast"
+          gravity="0 0 -9.6431"
+          iterations="100"
+          tolerance="1e-10"/>
+  <visual>
+    <global offwidth="1280" offheight="960"/>
+    <map znear="0.01" zfar="8"/>
+    <headlight ambient="0.4 0.4 0.4" diffuse="0.7 0.7 0.7"/>
+  </visual>
+  <asset>
+    <texture name="backdrop_grid" type="2d" builtin="checker"
+             rgb1="0.15 0.16 0.18" rgb2="0.20 0.21 0.24" width="256" height="256"/>
+    <material name="backdrop" texture="backdrop_grid" texrepeat="14 14"/>
+  </asset>
+  <worldbody>
+    <!-- Camera on the +y side: the view then shares the bench camera's
+         handedness (plane x-hat appears to the LEFT), so sim and real
+         videos read the same way side by side. -->
+    <light pos="-0.4 1.4 0.6" dir="0.25 -0.7 -0.35" diffuse="0.7 0.7 0.7"/>
+    <light pos="0.8 1.0 -0.8" dir="-0.4 -0.6 0.4" diffuse="0.35 0.35 0.4"/>
+    <geom name="backdrop" type="plane" pos="0.06 -0.15 -0.25" zaxis="0 1 0"
+          size="1.4 1.4 0.1" material="backdrop" contype="0" conaffinity="0"/>
+
+    <body name="camera_target" pos="0.06 0 -0.30"/>
+    <camera name="front" mode="targetbody" target="camera_target"
+            pos="0.06 1.6 -0.30" fovy="46"/>
+
+    <!-- Shoulder rail: crank pivot at the origin, J2 pivot +x. -->
+    <geom name="shoulder_rail" type="capsule"
+          fromto="0 0 0  0.087 0 0" size="0.014"
+          density="10" rgba="0.45 0.48 0.52 1" contype="0" conaffinity="0"/>
+
+    <!-- Coupler branch: crank C1 (motor) then rod C2 (passive). -->
+    <body name="crank_c1" pos="0 0 0">
+      <joint name="joint_c1" type="hinge" axis="0 1 0" limited="false" damping="0.01" armature="0.00313" frictionloss="0.5"/>
+      <inertial pos="0.04212 0 0" mass="0.07" diaginertia="2e-05 8.925e-05 8.925e-05"/>
+      <geom name="link_c1" type="capsule" fromto="0 0.01 0  0.12 0.01 -0" size="0.011" density="10" rgba="0.95 0.25 0.25 0.9" contype="0" conaffinity="0"/>
+      <body name="coupler_c2" pos="0.12 0 0">
+        <joint name="joint_c2" type="hinge" axis="0 1 0" limited="false" damping="0.005" armature="0" frictionloss="0.02"/>
+        <inertial pos="0.13 0 0" mass="0.122" diaginertia="2e-05 0.000692187 0.000692187"/>
+        <geom name="link_c2" type="capsule" fromto="0 0.01 0  0.26 0.01 -0" size="0.011" density="10" rgba="0.20 0.85 0.45 0.9" contype="0" conaffinity="0"/>
+        <site name="site_c2_tip" pos="0.26 0 0" size="0.007"
+              rgba="0.20 0.85 0.45 1"/>
+      </body>
+    </body>
+
+    <!-- Primary branch: L1 (motor), L2 + elbow plate (passive), payload. -->
+    <body name="upper_l1" pos="0.087 0 0">
+      <joint name="joint_j2" type="hinge" axis="0 1 0" limited="false" damping="0.01" armature="0.00313" frictionloss="0.5"/>
+      <inertial pos="0.08376 0 0" mass="0.225" diaginertia="2e-05 0.00112839 0.00112839"/>
+      <geom name="link_l1" type="capsule" fromto="0 -0.01 0  0.24 -0.01 -0" size="0.011" density="10" rgba="0.98 0.75 0.18 0.9" contype="0" conaffinity="0"/>
+      <body name="forearm_l2" pos="0.24 0 0">
+        <joint name="joint_j3" type="hinge" axis="0 1 0" limited="false" damping="0.005" armature="0" frictionloss="0.02"/>
+        <inertial pos="0.232834266 0 0" mass="0.228" diaginertia="2e-05 0.00173368 0.00173368"/>
+        <geom name="link_l2" type="capsule" fromto="0 -0.01 0  0.299658 -0.01 -0" size="0.011" density="10" rgba="0.16 0.56 0.96 0.9" contype="0" conaffinity="0"/>
+        <geom name="link_elbow" type="capsule" fromto="0 -0.01 0  -0.08485281374 -0.01 -0.08485281374" size="0.011" density="10" rgba="0.16 0.56 0.96 0.9" contype="0" conaffinity="0"/>
+        <body name="elbow_plate" pos="0 0 0">
+          <inertial pos="-0.03461994801 0 -0.03461994801"
+                    mass="0.065172"
+                    diaginertia="2e-05 8.60488e-05 8.60488e-05"/>
+        </body>
+        <site name="site_elbow_tip"
+              pos="-0.08485281374 0 -0.08485281374"
+              size="0.007" rgba="0.16 0.56 0.96 1"/>
+        <site name="site_ee" pos="0.299658 0 0" size="0.009"
+              rgba="0.96 0.55 0.10 1"/>
+        <body name="payload" pos="0.299658 0 0">
+          <inertial pos="0 0 0" mass="1.39"
+                    diaginertia="1e-4 1e-4 1e-4"/>
+          <geom name="payload_disc" type="cylinder" size="0.070 0.0065"
+                zaxis="0 1 0" pos="0 0.045 0" density="10"
+                rgba="0.25 0.30 0.75 0.9" contype="0" conaffinity="0"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <equality><connect name="closure" site1="site_c2_tip" site2="site_elbow_tip" solref="0.002 1" solimp="0.99 0.999 0.001"/></equality>
+  <keyframe>
+    <key name="home" qpos="3.019675147 -1.717986251 1.653583431 -1.087079905"/>
+  </keyframe>
+</mujoco>

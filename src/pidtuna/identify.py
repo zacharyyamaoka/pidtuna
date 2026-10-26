@@ -1,0 +1,277 @@
+"""Identify the joint from motion it already made: tau = J qdd + b qd + tau_c tanh(qd / band) + g_s sin q + g_c cos q.
+
+Batch least squares over the moving, unsaturated rows of any traces (the identification tapes at start-up, or a day of
+deployment logs), with block-bootstrap 95 % intervals and a refusal when the motion did not excite a term. ``Rls`` is the
+same regressor recursively, for live re-identification.
+
+WHY tau is the requested torque: moteus reports what it asked the current loop for, not a dynamometer reading. On a board
+whose torque constant is off, J, b and tau_c come out scaled by the same factor - and so do the gains computed from them,
+which is exactly what the board needs (the error cancels in kp = J wn^2 at the board's own torque scale).
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterable, Sequence
+from dataclasses import replace
+
+import numpy as np
+
+from .types import PlantModel, Trace, gravity_basis
+
+TERMS = ("inertia_kg_m2", "viscous_nm_s_rad", "coulomb_nm", "gravity_sin_nm", "gravity_cos_nm")
+# WHY 0.02 rad/s: below it the Coulomb term's sign is a guess (``Rls`` skips the same rows)
+MIN_SPEED_RAD_S = 0.02
+CONDITION_LIMIT = 100.0
+DERIVATIVE_WINDOW_S = 0.11
+SATURATED_FRACTION = 0.98
+BOOTSTRAP_BLOCKS = 20
+BOOTSTRAP_RESAMPLES = 60
+
+
+def regressor(q: np.ndarray, qd: np.ndarray, qdd: np.ndarray, band_rad_s: float, linear: bool = False) -> np.ndarray:
+    sin_q, cos_q = gravity_basis(q, linear)
+    return np.column_stack([qdd, qd, np.tanh(qd / band_rad_s), sin_q, cos_q])
+
+
+def smooth_derivatives(t: np.ndarray, q: np.ndarray, *, window_s: float = 0.11, order: int = 4) -> tuple[np.ndarray, np.ndarray]:
+    """(qd, qdd) by a local polynomial fit over ``window_s`` (Savitzky-Golay on an uneven clock).
+
+    WHY from q, not the reported velocity: differentiating moteus' filtered velocity a second time amplifies its noise.
+    WHY a quartic over 110 ms (measured on 100 Hz rows): a quadratic over 70 ms keeps only 90 % of a 5.7 Hz
+    chirp's acceleration - and every lost percent reads as extra inertia; the quartic keeps 98.6 % at the same noise.
+    """
+
+    half = window_s / 2.0
+    qd, qdd = np.zeros_like(q), np.zeros_like(q)
+    lo = hi = 0
+    for index, centre in enumerate(t):
+        while t[lo] < centre - half:
+            lo += 1
+        while hi + 1 < len(t) and t[hi + 1] <= centre + half:
+            hi += 1
+        dt = t[lo : hi + 1] - centre
+        if len(dt) < order + 2:
+            continue
+        coefficients = np.polyfit(dt, q[lo : hi + 1], order)
+        qd[index], qdd[index] = coefficients[-2], 2.0 * coefficients[-3]
+    return qd, qdd
+
+
+def _half_rows(t: np.ndarray) -> int:
+    spacing = float(np.median(np.diff(t))) if len(t) > 1 else 0.01
+    return max(1, int(math.ceil(DERIVATIVE_WINDOW_S / 2.0 / spacing)))
+
+
+def interval_mean_torque(trace: Trace, qd: np.ndarray, qdd: np.ndarray, *, sample_phase: float, torque_delay_s: float = 0.0) -> np.ndarray:
+    """The torque the joint felt over each command interval, from the one the board reported at a single instant.
+
+    Between commands moteus advances its control position at the commanded velocity, so the PD torque drifts across each
+    interval Delta. A reply sampled at fraction ``sample_phase`` of it (0 = right after the new command latched) differs
+    from the interval's mean by kp (qd - qd_ref)(p - 1/2) Delta + kp qdd (p^2/2 - 1/6) Delta^2 + kd qdd (p - 1/2) Delta.
+    WHY it matters (found in sim): regressing on a latch-time sample reads kd Delta / 2 + kp Delta^2 / 6 as
+    inertia - +40 % on a JMC at 100 Hz rows. 0.5 is the agnostic default (no correction); a sim that logs at the latch is 0.
+
+    ``torque_delay_s`` is the other half: an effective delay delta between the state a row logs and the state its torque was
+    computed from, so the closed-loop PD terms leak into the regression as J - kd.delta and b - kp.delta. WHY (a real geared
+    joint, chirps at kd x0.6 / x1.6): J fell with kd at every phase; a 3.5-10 ms delta made it flat (J ~0.0075 kg.m2).
+    ``calibrate_delay`` measures it per joint.
+    """
+
+    t = trace.t
+    if len(t) < 2:
+        return trace.tau_nm
+    delta = np.diff(t, append=t[-1] + (t[-1] - t[-2]))
+    kp, kd, p = trace.controller.gains.kp, trace.controller.gains.kd, sample_phase
+    latch = kp * (qd - trace.qd_target) * (p - 0.5) * delta + kp * qdd * (p * p / 2 - 1.0 / 6.0) * delta**2 + kd * qdd * (p - 0.5) * delta
+    return trace.tau_nm + latch + torque_delay_s * (kp * (qd - trace.qd_target) + kd * qdd)
+
+
+def rows_of(
+    traces: Iterable[Trace], *, band_rad_s: float = 0.01, sample_phase: float = 0.5, torque_delay_s: float = 0.0, linear: bool = False
+) -> tuple[np.ndarray, np.ndarray]:
+    """Stacked (regressor, torque) over every moving, unsaturated, in-tape row; the feed-forward is part of the torque."""
+
+    blocks, torques = [], []
+    for trace in traces:
+        window = trace.window()
+        if len(window.t) < 8:
+            continue
+        qd, qdd = smooth_derivatives(window.t, window.q, window_s=DERIVATIVE_WINDOW_S)
+        # WHY a row is kept only if its whole derivative window is moving (measured): a stick at a reversal is a kink
+        # in velocity, and a 110 ms polynomial straddling it smears qdd - on a JMC that read +44 % inertia and +48 % viscous
+        slow = np.abs(qd) < max(MIN_SPEED_RAD_S, band_rad_s)
+        near_slow = np.convolve(slow.astype(float), np.ones(2 * _half_rows(window.t) + 1), mode="same") > 0
+        keep = ~near_slow & (np.abs(window.tau_nm) < SATURATED_FRACTION * trace.torque_cap_nm)
+        keep[:4] = keep[-4:] = False  # the fit's edges have one-sided windows
+        torque = interval_mean_torque(window, qd, qdd, sample_phase=sample_phase, torque_delay_s=torque_delay_s)
+        # WHY the midpoint: a command interval's mean torque moved the joint over the whole interval, so it pairs with the
+        # state at the interval's middle - (1/2 - p) Delta after the sample; at the sample itself b qdd Delta / 2 reads as inertia
+        delta = np.diff(window.t, append=window.t[-1] + (window.t[-1] - window.t[-2]))
+        middle = window.t + (0.5 - sample_phase) * delta
+        q_mid, qd_mid, qdd_mid = (np.interp(middle, window.t, series) for series in (window.q, qd, qdd))
+        blocks.append(regressor(q_mid[keep], qd_mid[keep], qdd_mid[keep], band_rad_s, linear))
+        torques.append(torque[keep])
+    if not blocks:
+        return np.zeros((0, len(TERMS))), np.zeros(0)
+    return np.vstack(blocks), np.concatenate(torques)
+
+
+def _solve(matrix: np.ndarray, torque: np.ndarray, columns: Sequence[int]) -> tuple[np.ndarray, float, float]:
+    sub = matrix[:, columns]
+    scale = np.linalg.norm(sub, axis=0)
+    scale[scale == 0] = 1.0
+    normalized = sub / scale
+    condition = float(np.linalg.cond(normalized))
+    solution, *_ = np.linalg.lstsq(normalized, torque, rcond=None)
+    solution = solution / scale
+    full = np.zeros(matrix.shape[1])
+    full[list(columns)] = solution
+    residual = float(np.sqrt(np.mean((matrix @ full - torque) ** 2)))
+    return full, condition, residual
+
+
+def identify(
+    traces: Iterable[Trace],
+    *,
+    band_rad_s: float = 0.01,
+    priors: PlantModel | None = None,
+    gravity: bool = True,
+    seed: int = 0,
+    sample_phase: float = 0.5,
+    torque_delay_s: float = 0.0,
+    intervals: bool = True,
+    linear: bool = False,
+) -> PlantModel:
+    """The joint's model from traces; refuses (falls back to priors, ``source="prior"``) when the motion cannot tell the terms apart.
+
+    WHY gravity is dropped before refusing: a joint on a vertical axis (the ``qdd`` demo) has no gravity to see, and its
+    sin/cos columns are then nearly constant over a small travel - collinear with nothing useful. Dropping them is the
+    honest model for that joint; a refusal is for when inertia or friction cannot be separated.
+    """
+
+    matrix, torque = rows_of(traces, band_rad_s=band_rad_s, sample_phase=sample_phase, torque_delay_s=torque_delay_s, linear=linear)
+    if len(torque) < 50:
+        return _prior_or_raise(priors, f"{len(torque)} moving rows (< 50)")
+    # WHY drop the sin column on a linear axis: its regressor is all zeros (a constant force lives in the cos column)
+    columns = ([0, 1, 2, 4] if linear else list(range(len(TERMS)))) if gravity else [0, 1, 2]
+    solution, condition, residual = _solve(matrix, torque, columns)
+    notes = []
+    if condition > CONDITION_LIMIT and gravity:
+        solution, condition, residual = _solve(matrix, torque, [0, 1, 2])
+        columns = [0, 1, 2]
+        notes.append("gravity dropped (not excited)")
+    if condition > CONDITION_LIMIT or solution[0] <= 0:
+        return _prior_or_raise(priors, f"ill-conditioned (cond {condition:.0f}) or J <= 0")
+    rng = np.random.default_rng(seed)
+    blocks = np.array_split(np.arange(len(torque)), BOOTSTRAP_BLOCKS)
+    draws = []
+    for _ in range(BOOTSTRAP_RESAMPLES if intervals else 0):
+        pick = np.concatenate([blocks[index] for index in rng.integers(0, len(blocks), len(blocks))])
+        draws.append(_solve(matrix[pick], torque[pick], columns)[0])
+    draws = np.array(draws) if draws else np.zeros((0, len(TERMS)))
+    ci95 = {} if not len(draws) else {name: (float(np.percentile(draws[:, index], 2.5)), float(np.percentile(draws[:, index], 97.5))) for index, name in enumerate(TERMS) if index in columns}
+    inertia, viscous, coulomb, g_sin, g_cos = (float(value) for value in solution)
+    if viscous < 0:
+        notes.append(f"viscous {viscous:.3g} < 0 clipped (a Stribeck drop the tanh cannot hold)")
+    return PlantModel(
+        inertia_kg_m2=inertia,
+        viscous_nm_s_rad=max(0.0, viscous),
+        coulomb_nm=max(0.0, coulomb),
+        gravity_sin_nm=g_sin,
+        gravity_cos_nm=g_cos,
+        band_rad_s=band_rad_s,
+        residual_nm=residual,
+        condition=condition,
+        rows=len(torque),
+        source="identified" + (f" ({'; '.join(notes)})" if notes else ""),
+        ci95=ci95,
+        linear=linear,
+    )
+
+
+MAX_TORQUE_DELAY_S = 0.02
+
+
+def calibrate_delay(
+    soft: Sequence[Trace], stiff: Sequence[Trace], *, sample_phase: float = 0.5, band_rad_s: float = 0.01, prior_s: float = 0.0, linear: bool = False
+) -> tuple[float, str]:
+    """The torque-state delay that makes the inertia the same under two kd values (same tape, kp alike): (delta s, how found).
+
+    J_apparent = J - kd.delta, so with kd_soft < kd_stiff the soft fit reads higher until delta is right; bisection on the gap.
+    Falls back to ``prior_s`` when the gap never closes inside [0, 20 ms] (the motion did not separate them).
+    """
+
+    kd_soft, kd_stiff = soft[0].controller.gains.kd, stiff[0].controller.gains.kd
+    if not kd_stiff > kd_soft:
+        return prior_s, "prior (the two kd groups are not distinct)"
+
+    def gap(delay: float) -> float:
+        return (identify(soft, sample_phase=sample_phase, torque_delay_s=delay, band_rad_s=band_rad_s, gravity=False, intervals=False, linear=linear).inertia_kg_m2
+                - identify(stiff, sample_phase=sample_phase, torque_delay_s=delay, band_rad_s=band_rad_s, gravity=False, intervals=False, linear=linear).inertia_kg_m2)
+
+    low, high = 0.0, MAX_TORQUE_DELAY_S
+    try:
+        gap_low = gap(low)
+    except ValueError as error:
+        return prior_s, f"prior ({error})"
+    if gap_low <= 0.0:
+        return 0.0, f"0 ms (J already kd-independent: gap {gap_low:.3g})"
+    try:
+        if gap(high) > 0.0:
+            return prior_s, f"prior (the gap stays open to {1e3 * MAX_TORQUE_DELAY_S:.0f} ms)"
+    except ValueError:
+        pass  # refused at the far end: the crossing lies inside
+    for _ in range(18):
+        middle = 0.5 * (low + high)
+        try:
+            closed = gap(middle) <= 0.0
+        except ValueError:
+            closed = True  # a fit that refuses past here is past the crossing
+        low, high = (low, middle) if closed else (middle, high)
+    return 0.5 * (low + high), f"{1e3 * 0.5 * (low + high):.2f} ms from J at kd {kd_soft:.3g} vs {kd_stiff:.3g}"
+
+
+def _prior_or_raise(priors: PlantModel | None, reason: str) -> PlantModel:
+    if priors is None:
+        raise ValueError(f"identification refused: {reason}, and the servo has no priors to fall back to")
+    return replace(priors, source=f"prior (identification refused: {reason})")
+
+
+def drift(old: PlantModel, new: PlantModel) -> dict[str, float]:
+    """Relative change per term (new / old - 1): inertia, viscous, coulomb and gravity (its magnitude - the sin/cos split of a
+    small gravity term is noise), for the deployment loop's 'has the joint changed' report."""
+
+    pairs = {"inertia": (old.inertia_kg_m2, new.inertia_kg_m2), "viscous": (old.viscous_nm_s_rad, new.viscous_nm_s_rad),
+             "coulomb": (old.coulomb_nm, new.coulomb_nm), "gravity": (old.gravity_nm, new.gravity_nm)}
+    return {name: (after / before - 1.0) if abs(before) > 1e-12 else math.nan for name, (before, after) in pairs.items()}
+
+
+class Rls:
+    """Recursive least squares over the same regressor, with exponential forgetting (live re-identification).
+
+    ``forgetting`` 0.999 at 100 Hz remembers ~10 s; rows below MIN_SPEED_RAD_S are skipped like the batch fit.
+    """
+
+    def __init__(self, *, forgetting: float = 0.999, band_rad_s: float = 0.01, initial: PlantModel | None = None, covariance: float = 1e3):
+        self.forgetting, self.band_rad_s = forgetting, band_rad_s
+        self.theta = np.array([getattr(initial, name) for name in TERMS], float) if initial else np.zeros(len(TERMS))
+        self.covariance = np.eye(len(TERMS)) * covariance
+        self.updates = 0
+
+    def update(self, q: float, qd: float, qdd: float, tau: float) -> bool:
+        if abs(qd) < MIN_SPEED_RAD_S:
+            return False
+        phi = regressor(np.array([q]), np.array([qd]), np.array([qdd]), self.band_rad_s)[0]
+        gain = self.covariance @ phi / (self.forgetting + phi @ self.covariance @ phi)
+        self.theta = self.theta + gain * (tau - phi @ self.theta)
+        self.covariance = (self.covariance - np.outer(gain, phi @ self.covariance)) / self.forgetting
+        trace = np.trace(self.covariance)
+        if trace > 1e4:  # WHY: unexcited directions blow up under forgetting (windup); clip the covariance
+            self.covariance *= 1e4 / trace
+        self.updates += 1
+        return True
+
+    def model(self) -> PlantModel:
+        inertia, viscous, coulomb, g_sin, g_cos = (float(value) for value in self.theta)
+        return PlantModel(inertia, max(0.0, viscous), max(0.0, coulomb), g_sin, g_cos, band_rad_s=self.band_rad_s, rows=self.updates, source="rls")

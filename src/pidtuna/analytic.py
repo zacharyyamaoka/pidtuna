@@ -1,0 +1,147 @@
+"""The analytic starting point: gains and feed-forward from the robot's model alone, before the joint moves.
+
+The analytic answer sets the initial point; tuning on the real joint or a simulator then improves on it. The
+model is what the robot description already knows - a joint's inertia (CAD / mass matrix + rotor), its friction and gravity
+(datasheet, CAD) - and the loop is what the hardware is configured to be (command/measurement delay, current-loop bandwidth,
+velocity filter, control rate). From those:
+
+1. ``gain_margin`` - the loop L(s) = C(s) e^(-s delay) / (1 + s / w_torque) / (J s^2 + b s), C = kp + kd s / (1 + s / w_velocity),
+   evaluated on a frequency grid: 1 / |L| where its phase first crosses -180 deg. The same loop model whose limit sits 6-27 %
+   below a simulated joint's real onset (examples/validate.py check 2: conservative, the safe side).
+2. ``max_bandwidth`` - the largest natural frequency wn whose closed-form gains (kp = J wn^2, kd = 2 zeta wn J - b) keep a gain
+   margin >= 2 (6 dB: kp may double before the loop rings).
+3. ``analytic_controller`` - those gains plus the model's feed-forward: the point the tuner's identification, sweep and search
+   then start from, on the simulator or the real joint.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from .gains import closed_form
+from .types import Controller, Feedforward, Gains, Goal, PlantModel
+
+FREQUENCIES = np.logspace(-0.5, 5.0, 4000)  # rad/s
+
+
+@dataclass(frozen=True)
+class LoopModel:
+    """The hardware's configured loop and its sensors (not identified; the sensor noise only where the description states it).
+
+    WHY the noise and quantization bounds: a gain margin alone allowed the ``lever`` demo 760x its board's kp in sim; what stops
+    a real joint first is sensor noise times gain - a real geared joint's torque chatter jumped at 2x kp, and its at-rest chatter
+    (~47 mN.m at kd 0.32 N.m.s/rad) implies a velocity noise of ~0.15 rad/s.
+    """
+
+    delay_s: float = 0.0005
+    torque_bandwidth_hz: float = 1000.0
+    velocity_filter_hz: float = 400.0
+    loop_hz: float = 4000.0
+    velocity_noise_rad_s: float = 0.0  # RMS of the velocity estimate at rest (0 = unknown: no chatter bound)
+    position_quantum_rad: float = 0.0  # one encoder count at the output (0 = unknown)
+    torque_cap_nm: float = math.inf
+    chatter_fraction: float = 0.02  # kd x velocity noise must stay under this share of the cap (the tuner's own chatter rule)
+    quantum_fraction: float = 0.01  # kp x one count must stay under this share of the cap
+    min_damping: float = 0.5  # when the kd budget runs out, damping may fall to this, no lower
+    # WHY two more bounds (the simulated conveyor): the loop model has no belt spring and no torque cap, and alone it
+    # asked a belt drive for kp 365,000 N/m at 189 rad/s - above the belt's stretch resonance, saturating past 0.7 mm of error
+    structural_hz: float = 0.0  # first structural resonance the description knows (belt / gearbox stiffness); bandwidth <= 1/3 of it
+    travel: float = 0.0  # the axis's travel; kp x (linear_range x travel) must not exceed the cap left after gravity and friction
+    linear_range: float = 0.01
+    # the gravity torque the description predicts at the working point (an arm's model gravity at home; a lever's at its origin) - it uses
+    # the cap whether the joint's own feed-forward or the arm's carries it. None: the model's gravity amplitude (conservative).
+    gravity_load_nm: float | None = None
+
+
+def gain_margin(inertia: float, viscous: float, gains: Gains, loop: LoopModel) -> float:
+    s = 1j * FREQUENCIES
+    velocity = s * np.exp(-s * 0.5 / loop.loop_hz) / (1.0 + s / (2 * math.pi * loop.velocity_filter_hz))
+    controller = gains.kp + gains.kd * velocity
+    plant = 1.0 / ((1.0 + s / (2 * math.pi * loop.torque_bandwidth_hz)) * (inertia * s * s + viscous * s))
+    open_loop = controller * np.exp(-s * (loop.delay_s + 0.5 / loop.loop_hz)) * plant
+    phase = np.unwrap(np.angle(open_loop))
+    crossing = np.nonzero(phase < -math.pi)[0]
+    return math.inf if not len(crossing) else float(1.0 / abs(open_loop[crossing[0]]))
+
+
+def candidate(model: PlantModel, loop: LoopModel, wn: float, zeta: float) -> Gains:
+    """Closed-form gains at wn, with kd held to the noise budget (damping then falls, never below ``min_damping``)."""
+
+    gains = closed_form(model, wn=wn, zeta=zeta)
+    if loop.velocity_noise_rad_s > 0 and math.isfinite(loop.torque_cap_nm):
+        kd_cap = loop.chatter_fraction * loop.torque_cap_nm / loop.velocity_noise_rad_s
+        gains = Gains(gains.kp, min(gains.kd, kd_cap), gains.ki)
+    return gains
+
+
+def limits(model: PlantModel, loop: LoopModel, gains: Gains, *, margin: float) -> dict[str, bool]:
+    wn = math.sqrt(gains.kp / model.inertia_kg_m2)
+    zeta = (gains.kd + model.viscous_nm_s_rad) / (2 * wn * model.inertia_kg_m2)
+    return {
+        "gain margin": gain_margin(model.inertia_kg_m2, model.viscous_nm_s_rad, gains, loop) >= margin,
+        "damping": zeta >= loop.min_damping - 1e-9,
+        "quantization": not (loop.position_quantum_rad > 0 and math.isfinite(loop.torque_cap_nm))
+        or gains.kp * loop.position_quantum_rad <= loop.quantum_fraction * loop.torque_cap_nm,
+        "structural mode": not loop.structural_hz or wn <= 2 * math.pi * loop.structural_hz / 3.0,
+        # WHY the headroom, not the cap (the simulated lever): a joint holding 4 N.m of gravity under a ~5 N.m cap has ~1 N.m
+        # left for feedback; against the whole cap the analytic point asked 47x the board's kp and saturated 14 % of the rows
+        "linear range": not (loop.travel and math.isfinite(loop.torque_cap_nm))
+        or gains.kp * loop.linear_range * loop.travel <= loop.torque_cap_nm - (model.gravity_nm if loop.gravity_load_nm is None else abs(loop.gravity_load_nm)) - model.coulomb_nm,
+    }
+
+
+def max_bandwidth(model: PlantModel, loop: LoopModel, *, zeta: float, margin: float = 2.0, wn_low: float = 0.5, wn_high: float = 5000.0) -> tuple[float, str]:
+    """Largest wn whose gains pass every limit, and the limit that binds (bisection on log wn)."""
+
+    def failing(wn: float) -> list[str]:
+        return [name for name, ok in limits(model, loop, candidate(model, loop, wn, zeta), margin=margin).items() if not ok]
+
+    if failing(wn_low):
+        return wn_low, f"even wn {wn_low} fails: {', '.join(failing(wn_low))}"
+    if not failing(wn_high):
+        return wn_high, "none below wn 5000"
+    low, high = math.log(wn_low), math.log(wn_high)
+    for _ in range(40):
+        middle = 0.5 * (low + high)
+        low, high = (middle, high) if not failing(math.exp(middle)) else (low, middle)
+    return math.exp(low), ", ".join(failing(math.exp(high)))
+
+
+def analytic_controller(
+    model: PlantModel, loop: LoopModel, goal: Goal | None = None, *, feedforward: bool = True, coulomb_fraction: float = 1.0, wn_cap: float | None = None
+) -> tuple[Controller, dict[str, Any]]:
+    """The closed-form controller at the highest bandwidth the loop allows: gain margin >= ``goal.gain_margin``, kd inside the
+    noise budget (damping >= 0.5), kp x one count inside 1 % of the cap. ``wn_cap`` bounds it further (a guard, a structural mode).
+
+    The feed-forward is the model's own (Coulomb at ``coulomb_fraction``, viscous, inertia, gravity): what a description and a
+    datasheet give before any motion.
+    """
+
+    goal = goal or Goal()
+    wn, binding = max_bandwidth(model, loop, zeta=goal.damping_ratio, margin=goal.gain_margin)
+    if wn_cap is not None and wn_cap < wn:
+        wn, binding = wn_cap, "the cap"
+    gains = candidate(model, loop, wn, goal.damping_ratio)
+    zeta = (gains.kd + model.viscous_nm_s_rad) / (2 * wn * model.inertia_kg_m2)
+    ff = model.feedforward(coulomb_fraction) if feedforward else Feedforward(linear=model.linear)
+    info = {"wn": wn, "zeta": zeta, "binding": binding, "gain_margin": gain_margin(model.inertia_kg_m2, model.viscous_nm_s_rad, gains, loop),
+            "kp": gains.kp, "kd": gains.kd, "model_inertia": model.inertia_kg_m2}
+    return Controller(gains, ff, label=f"analytic (wn {wn:.3g}, zeta {zeta:.2f}, bound by {binding})"), info
+
+
+def loop_of_truth(truth: Any, torque_cap_nm: float, *, travel: float = 0.0, structural_hz: float = 0.0) -> LoopModel:
+    """A ServoSim truth's configured loop: delay, current loop, filter, rate, and the sensor noise a standstill second would show
+    (white noise plus the filtered backward difference of a one-count quantized position). That noise reads the hidden TRUTH, so an
+    analytic start replaces it with what the description states (examples/robots.py ``configured_loop``); the rest is the board's configuration."""
+
+    quantum = ((1.0 if getattr(truth, "linear", False) else 2 * math.pi) / truth.encoder_counts_per_output_rev) if truth.encoder_counts_per_output_rev else 0.0
+    alpha = 1.0 - math.exp(-2 * math.pi * truth.velocity_filter_hz / truth.loop_hz)
+    quantization_noise = 0.5 * quantum * truth.loop_hz * math.sqrt(alpha / (2.0 - alpha))
+    return LoopModel(delay_s=truth.measurement_delay_s, torque_bandwidth_hz=truth.torque_bandwidth_hz, velocity_filter_hz=truth.velocity_filter_hz,
+                     loop_hz=truth.loop_hz, velocity_noise_rad_s=math.hypot(truth.velocity_noise_rad_s, quantization_noise),
+                     position_quantum_rad=quantum, torque_cap_nm=torque_cap_nm, travel=travel, structural_hz=structural_hz)
+

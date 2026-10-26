@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pidtuna"
+version = "0.1.0"
+description = "Turns a robot description into tuned joint gains: an analytic start from the model, then measured tuning on the robot."
+readme = "README.md"
+license-files = ["THIRD_PARTY_NOTICES.md"]
+authors = [{ name = "Zach Yamaoka" }]
+requires-python = ">=3.11"
+# WHY numpy only: the tuner core keeps one runtime dependency; MuJoCo is a plant behind the [arm] extra, never an import of the core
+dependencies = ["numpy>=1.26"]
+keywords = ["pid", "tuning", "robotics", "servo", "moteus", "mujoco"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.optional-dependencies]
+arm = ["mujoco>=3.11"]
+test = ["pidtuna[arm]", "pytest>=8"]
+
+[project.urls]
+Homepage = "https://pidtuna.com"
+Source = "https://github.com/zacharyyamaoka/pidtuna"
+
+[project.scripts]
+pidtuna = "pidtuna.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pidtuna"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/pidtuna", "tests", "examples", "tools", "README.md", "THIRD_PARTY_NOTICES.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

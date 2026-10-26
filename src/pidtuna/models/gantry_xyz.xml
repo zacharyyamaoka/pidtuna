@@ -1,0 +1,34 @@
+<!-- A 3-axis cartesian gantry for pidtuna (hand-written; plants/gantry_truths.py holds its hidden truths).
+     X (belt, horizontal) carries Y (belt, horizontal) carries Z (ball screw, vertical: gravity acts along it), which carries a
+     1.5 kg tool with site "tool" (where ArmSim folds the hidden payload). qpos 0 is mid-travel on every axis. Joint armature,
+     damping and frictionloss are 0 here: ArmSim sets them per axis from its truths. Contacts are off; the slides have no range,
+     the runner's travel guard is the stop. -->
+<mujoco model="gantry_xyz">
+  <compiler angle="radian" autolimits="true"/>
+  <option gravity="0 0 -9.81">
+    <flag contact="disable"/>
+  </option>
+  <worldbody>
+    <geom name="frame" type="box" size="0.45 0.45 0.01" contype="0" conaffinity="0" rgba="0.3 0.3 0.32 1"/>
+    <body name="x_carriage" pos="0 0 0.7">
+      <joint name="axis_x" type="slide" axis="1 0 0" limited="false"/>
+      <inertial pos="0 0 0" mass="6" diaginertia="0.19 0.02 0.19"/>
+      <geom type="box" size="0.04 0.3 0.03" contype="0" conaffinity="0" rgba="0.85 0.55 0.15 1"/>
+      <body name="y_carriage" pos="0 0 -0.06">
+        <joint name="axis_y" type="slide" axis="0 1 0" limited="false"/>
+        <inertial pos="0 0 0" mass="3" diaginertia="0.006 0.006 0.008"/>
+        <geom type="box" size="0.06 0.05 0.03" contype="0" conaffinity="0" rgba="0.2 0.6 0.9 1"/>
+        <body name="z_carriage" pos="0 0 -0.12">
+          <joint name="axis_z" type="slide" axis="0 0 1" limited="false"/>
+          <inertial pos="0 0 0" mass="1.2" diaginertia="0.004 0.004 0.0005"/>
+          <geom type="box" size="0.025 0.025 0.1" contype="0" conaffinity="0" rgba="0.3 0.8 0.4 1"/>
+          <body name="tool_body" pos="0 0 -0.12">
+            <inertial pos="0 0 0" mass="1.5" diaginertia="0.002 0.002 0.001"/>
+            <geom type="cylinder" size="0.03 0.03" contype="0" conaffinity="0" rgba="0.6 0.6 0.65 1"/>
+            <site name="tool" pos="0 0 -0.04" size="0.008"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>
