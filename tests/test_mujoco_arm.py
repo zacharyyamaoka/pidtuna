@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import pickle
 import time
 from dataclasses import replace
@@ -190,8 +191,23 @@ def test_runner_guards_abort_and_truncate(ur5e):
     trace = sim.joint("wrist_1_joint", holds={"shoulder_lift_joint": weak}).run(
         Tape("long-hold", "hold", duration_s=3.0), arm.joint("wrist_1_joint").as_found
     )
-    assert trace.reason in {"travel", "overspeed"}
+    # WHY (2026-11-13): the collapsing shoulder trips the guard; the tuned joint's trace names it instead of claiming the trip itself
+    assert trace.reason in {"stopped (shoulder_lift_joint travel)", "stopped (shoulder_lift_joint overspeed)"}, trace.reason
+    assert not trace.complete
     assert len(trace.t) < 300
+
+
+def test_an_abort_names_the_joint_whose_guard_tripped(ur5e):
+    arm, truths, path = ur5e
+    sim = ArmSim(arm, truths, mjcf_path=path, payload_kg=8.0, model_feedforward=False)
+    weak = Controller(arm.joint("shoulder_lift_joint").gains.scaled(0.25, 0.25))
+    traces = sim.run_arm({name: Tape(f"hold-{name}", "hold", duration_s=3.0) for name in JOINTS}, {"shoulder_lift_joint": weak})
+    culprits = [name for name, trace in traces.items() if trace.reason in {"travel", "overspeed", "diverged"}]
+    assert len(culprits) == 1, {name: trace.reason for name, trace in traces.items()}
+    for name, trace in traces.items():
+        assert not trace.complete
+        if name != culprits[0]:
+            assert trace.reason.startswith(f"stopped ({culprits[0]} "), trace.reason
 
 
 def test_ten_second_tape_wall_time(ur5e, capsys):
@@ -209,3 +225,24 @@ def test_ten_second_tape_wall_time(ur5e, capsys):
         print(f"\n10 s single-joint tape: {wall:.2f} s wall ({len(trace.t)} rows)")
     assert trace.complete
     assert wall < 3.0
+
+
+def test_static_model_feedforward_holds_a_closed_chain_away_from_home():
+    """A five-bar held 0.25 rad from home on soft gains: the box's home-fitted gravity leaves a sag; the loop-consistent static model
+    gravity removes it (and is the gravity torque itself on the open-chain UR5e)."""
+
+    from pidtuna.plants.five_bar_truths import JOINTS as FB_JOINTS, five_bar
+
+    arm, truths, path = five_bar()
+    frictionless = {name: replace(truth, coulomb_nm=0.0, viscous_nm_s_rad=0.0) for name, truth in truths.items()}
+    soft = {servo.name: Controller(servo.gains.scaled(0.5, 1.0)) for servo in arm.joints}  # no box feed-forward at all
+    tapes_by_joint = {name: Tape("away", "waypoints", legs=((0.25, 1.0, 1.5),), motion_class="step") for name in FB_JOINTS}
+    errors = {}
+    for static in (False, True):
+        sim = ArmSim(arm, frictionless, mjcf_path=path, static_model_feedforward=static)
+        traces = sim.run_arm(tapes_by_joint, soft)
+        if not all(t.complete for t in traces.values()):
+            errors[static] = math.inf  # collapsed (measured: without it the soft five-bar falls through its travel guard)
+            continue
+        errors[static] = max(abs(float(np.mean(t.q[(t.t > 1.6) & (t.t < 2.4)] - t.q_target[(t.t > 1.6) & (t.t < 2.4)]))) for t in traces.values())
+    assert errors[True] < 2e-3 and errors[True] < 0.1 * errors[False], errors

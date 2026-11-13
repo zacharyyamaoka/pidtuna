@@ -230,8 +230,17 @@ def tune_arm(
         out = {name for name in offenders if name in moved}
         return sorted(out | moved if any(name not in moved for name in offenders) else out)
 
+    def tripped(name: str, runs: Mapping[str, Sequence[Trace]]) -> bool:
+        """The joint's own guard stopped a run (its partners' traces say "stopped (<joint> <guard>)" and are not blamed for it)."""
+
+        return any(not trace.complete and not trace.reason.startswith("stopped (") for trace in runs[name])
+
     def offends(name: str, scores: Mapping[str, Score], combination: Mapping[str, Controller], runs: Mapping[str, Sequence[Trace]]) -> bool:
         joint_goal = goals.get(name, goal)
+        if any(not trace.complete for trace in runs[name]) and not tripped(name, runs):
+            # a partner stopped the run: this joint's truncated scores say nothing; the culprit is blamed (and, if it kept its as-found
+            # controller, ``blamed`` softens the changed partners that moved it)
+            return False
         cap, own = joint_goal.ringing_cap_mrad, combination[name] != baseline[name]
         # with every target still, the joint's explicit ringing limit if the goal sets one, else the cap - never relaxed by how the as-found
         # arm rings (else an explicit 0.05 mrad would be silently raised and 0.5 mrad delivered)
@@ -270,7 +279,7 @@ def tune_arm(
         # WHY saturation and chatter too: a pick alternating +-3 N.m - 100 % of rows at the cap, 4.2 N.m of chatter - would pass
         # the arm check on positional cost alone; the joint's own gates apply with the whole arm moving
         chatters = scores[name].chatter_nm > results[name].verdict.get("chatter_limit_nm", math.inf)
-        return not scores[name].complete or rings or saturation_regresses(name, runs) or chatters or joint_cost(name, scores) > joint_cost(name, before)
+        return tripped(name, runs) or rings or saturation_regresses(name, runs) or chatters or joint_cost(name, scores) > joint_cost(name, before)
 
     for round_index in range(BACK_OFF_ROUNDS + 1):
         after_traces = run_all(controllers)
@@ -297,6 +306,7 @@ def tune_arm(
                    else "stopped or tracked worse than the single-axis gate allows" if worse_than_single_axis_allows(name, after)
                    else "was never seen with every target still" if still is None
                    else "rang with every target still" if still > limit
+                   else "tripped its travel / speed guard" if tripped(name, after_traces)
                    else "saturated" if saturation_regresses(name, after_traces)
                    else "chattered" if after[name].chatter_nm > results[name].verdict.get("chatter_limit_nm", math.inf)
                    else "rang" if after[name].ringing_mrad > results[name].verdict["ringing_threshold_mrad"] else "tracked worse")

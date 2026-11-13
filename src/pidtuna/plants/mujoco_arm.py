@@ -181,6 +181,11 @@ class _Rig:
         self.closed = bool(self.true.neq)
         self.home_qpos = self._assembled_home(np.array([servo.envelope.origin_rad or 0.0 for servo in joints]))
 
+    def assembled(self, actuated: np.ndarray) -> np.ndarray:
+        """Full qpos with the actuated joints at ``actuated`` and the passive ones re-solved into the loop closures."""
+
+        return self._assembled_home(np.asarray(actuated, float))
+
     def _assembled_home(self, home: np.ndarray) -> np.ndarray:
         """Full qpos at the arm's home: actuated joints at home, passive ones from the keyframe (else qpos0), then moved
         (Gauss-Newton on the closure residual, passive dofs only) until every loop closes."""
@@ -224,6 +229,22 @@ class _Rig:
         direction[free] = response / response[0]
         return float(1.0 / response[0]), direction
 
+    def static_gravity(self, actuated: np.ndarray) -> np.ndarray:
+        """The actuated torques that hold the NOMINAL arm still at ``actuated`` (passives re-closed): S^T tau + Jc^T lambda = g(q), least
+        squares over (tau, lambda). On an open chain it is the gravity torque itself; on a closed one the loop carries its share."""
+
+        model = self.nominal
+        data = self._static_data if getattr(self, "_static_data", None) is not None else mujoco.MjData(model)
+        self._static_data = data
+        data.qpos[:] = self.assembled(actuated)
+        data.qvel[:] = 0.0
+        mujoco.mj_forward(model, data)
+        columns = [np.eye(model.nv)[:, self.dof_index]]
+        if self.closed:
+            columns.append(_equality_rows(model, data)[1].T)
+        solution = np.linalg.lstsq(np.hstack(columns), data.qfrc_bias, rcond=None)[0]
+        return solution[: len(self.dof_index)]
+
     def gravity(self, direction: np.ndarray, *, true: bool = False) -> float:
         model = self.true if true else self.nominal
         data = mujoco.MjData(model)
@@ -263,6 +284,7 @@ class ArmSim:
         loop_hz: float = 4000.0,
         model_feedforward: bool = True,
         payload_site: str = PAYLOAD_SITE,
+        static_model_feedforward: bool = False,
     ):
         missing = [servo.name for servo in arm.joints if servo.name not in truths]
         if missing:
@@ -279,6 +301,11 @@ class ArmSim:
         self.loop_hz = loop_hz
         self.model_feedforward = model_feedforward
         self.payload_site = payload_site
+        # WHY: with the model feed-forward off (a closed chain), each box's gravity is a sin/cos of its own angle fitted at home - mm off
+        # at stops far from home, where a real runner feeds the model's gravity at every pose. This adds the nominal model's STATIC
+        # gravity (``_Rig.static_gravity``: loop-consistent, no inertia) on any topology; off by default so tuning keeps each box owning
+        # its load. Strip the boxes' own gravity terms when it is on, or gravity is fed twice.
+        self.static_model_feedforward = static_model_feedforward
         self._rig: _Rig | None = None
         self.last_run: dict = {}  # diagnostics of the last in-process run: loop-closure error, passive joint paths
 
@@ -304,6 +331,7 @@ class ArmSim:
             loop_hz=self.loop_hz,
             model_feedforward=self.model_feedforward,
             payload_site=self.payload_site,
+            static_model_feedforward=self.static_model_feedforward,
         )
 
     @property
@@ -439,6 +467,10 @@ class ArmSim:
             for row in range(rows):
                 ff[row] += inverse(q_ref[row], qd_ref[row], qdd_ref[row])
             ff_hold += inverse(home, zeros, zeros)
+        elif self.static_model_feedforward:
+            for row in range(rows):
+                ff[row] += rig.static_gravity(q_ref[row])
+            ff_hold += rig.static_gravity(home)
         ff_rows, q_rows, qd_rows = ff.tolist(), q_ref.tolist(), qd_ref.tolist()
         ff_hold_list, home_list, zero_list = ff_hold.tolist(), home.tolist(), zeros.tolist()
 
@@ -476,6 +508,7 @@ class ArmSim:
         cmd_q, cmd_qd, cmd_ff = list(home_list), list(zero_list), list(ff_hold_list)
         logs = [([], [], [], [], [], [], []) for _ in order]  # t, q, qd, tau, q_target, qd_target, tau_ff
         reason = "complete"
+        culprit = -1  # the joint whose guard stopped the run
         floor, exp = math.floor, math.exp
         command_index = -preroll_commands  # negative = pre-roll (not logged)
         next_command_tick = 0.0
@@ -505,6 +538,7 @@ class ArmSim:
                     elif logged and abs(position - home_list[index]) > travel_limit[index]:
                         reason = "travel"
                     if reason != "complete":
+                        culprit = index
                         break
                 if reason != "complete":
                     break
@@ -568,7 +602,9 @@ class ArmSim:
                 tau_ff_nm=arrays[6],
                 torque_cap_nm=caps[index],
                 prelude_s=0.0,
-                reason=reason,
+                # WHY name the culprit (2026-11-13, the full arm): one joint's guard stops the whole run, and every joint's trace said
+                # "travel"; the arm check then blamed all seven and backed every one off, the tuned wrist with them
+                reason=reason if reason == "complete" or index == culprit else f"stopped ({joints[culprit].name} {reason})",
                 source=f"sim:{self.arm.name}:{servo.name}",
             )
         return traces
