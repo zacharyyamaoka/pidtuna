@@ -341,7 +341,7 @@ def tune_arm(
             notes.append(f"Still offending after {BACK_OFF_ROUNDS} back-offs: {', '.join(offenders)}; kept the best combination that leaves no joint worse than as found"
                          f"{' (as found: ' + ', '.join(kept) + ')' if kept else ''}.")
         elif any(tripped(name, before_traces) for name in results):
-            # WHY (2026-11-13, a full arm whose as-found wrist could not follow a pick): "no joint worse than as found" cannot be judged
+            # WHY (an arm whose as-found wrist could not follow a pick): "no joint worse than as found" has no reference
             # against a run that tripped its guards, and reverting delivers gains that cannot finish the motion. Deliver the best
             # combination that finishes, and say which gates it still misses.
             best = best_finishing(tried, list(results))
