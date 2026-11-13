@@ -42,7 +42,10 @@ def smooth_derivatives(t: np.ndarray, q: np.ndarray, *, window_s: float = 0.11, 
     chirp's acceleration - and every lost percent reads as extra inertia; the quartic keeps 98.6 % at the same noise.
     """
 
-    half = window_s / 2.0
+    # WHY widen at slow rates: a quartic needs order + 2 samples, and 110 ms at 50 Hz holds 5-6 - every row was skipped and qd read 0
+    # (a real 50 Hz runner's 300 deg run gave the fit two "moving" rows)
+    spacing = float(np.median(np.diff(t))) if len(t) > 1 else 0.0
+    half = max(window_s / 2.0, 0.5 * (order + 2) * spacing)
     qd, qdd = np.zeros_like(q), np.zeros_like(q)
     lo = hi = 0
     for index, centre in enumerate(t):
@@ -60,7 +63,8 @@ def smooth_derivatives(t: np.ndarray, q: np.ndarray, *, window_s: float = 0.11, 
 
 def _half_rows(t: np.ndarray) -> int:
     spacing = float(np.median(np.diff(t))) if len(t) > 1 else 0.01
-    return max(1, int(math.ceil(DERIVATIVE_WINDOW_S / 2.0 / spacing)))
+    # the same window smooth_derivatives uses (widened to a quartic's 6 samples at slow rates)
+    return max(1, int(math.ceil(max(DERIVATIVE_WINDOW_S / 2.0, 3.0 * spacing) / spacing)))
 
 
 def interval_mean_torque(trace: Trace, qd: np.ndarray, qdd: np.ndarray, *, sample_phase: float, torque_delay_s: float = 0.0) -> np.ndarray:
