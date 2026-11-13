@@ -26,7 +26,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .identify import drift, identify
+import numpy as np
+
+from .identify import CONDITION_LIMIT, _solve, drift, identify, rows_of
 from .types import Controller, Feedforward, Gains, PlantModel, Servo, Trace
 
 SCHEMA = "pidtuna/tier-1"
@@ -259,19 +261,46 @@ def reidentify(
     provenance: Provenance,
     version: str,
     prior_rows: float | None = None,
+    friction_fallback: bool = True,
     **identify_options: Any,
 ) -> ModelUpdate:
     """Re-fit one joint's model on new traces and blend it into the prior: the step that carries real data back into the SIM tier.
 
     ``prior_rows`` is the evidence the prior stands on (default: its own ``rows``, or ``DEFAULT_PRIOR_ROWS`` for a model that came
-    from a description, with no rows). ``identify_options`` go to ``identify`` (band, torque delay, linear ...).
+    from a description, with no rows). ``identify_options`` go to ``identify`` (band, torque delay, linear ...). When the full fit
+    refuses (constant-speed jogs never excite inertia), ``friction_fallback`` fits friction alone with the prior's J and gravity.
     """
 
-    measured = identify(list(traces), priors=prior, **identify_options)
+    traces = list(traces)
+    measured = identify(traces, priors=prior, **identify_options)
+    if measured.source.startswith("prior") and friction_fallback:
+        measured = identify_friction(traces, prior, **{key: value for key, value in identify_options.items() if key in FRICTION_OPTIONS})
     weight_rows = prior_rows if prior_rows is not None else (prior.rows or DEFAULT_PRIOR_ROWS)
     posterior = blend(prior, measured, prior_rows=weight_rows)
     return ModelUpdate(joint=joint, prior=prior, measured=measured, posterior=posterior, prior_rows=float(weight_rows),
                        measured_rows=int(measured.rows), provenance=provenance, version=version)  # fmt: skip
+
+
+FRICTION_OPTIONS = ("band_rad_s", "sample_phase", "torque_delay_s", "linear")
+
+
+def identify_friction(traces: Iterable[Trace], prior: PlantModel, **options: Any) -> PlantModel:
+    """Viscous + Coulomb only, with the prior's inertia and gravity subtracted from the torque: what slow constant-speed motion
+    (a jog, a homing seek) can tell. Returns a model whose ``source`` says so; refuses (``source="prior ..."``, rows 0) when there
+    are too few moving rows or both directions are not seen (Coulomb and an offset are then the same column)."""
+
+    matrix, torque = rows_of(list(traces), **options)
+    if len(torque) < 50:
+        return replace(prior, rows=0, source=f"prior ({len(torque)} moving rows for a friction fit)")
+    signs = np.sign(matrix[:, 2])
+    if not (np.any(signs > 0) and np.any(signs < 0)):
+        return replace(prior, rows=0, source="prior (one direction only: Coulomb not separable)")
+    residual_torque = torque - matrix[:, 0] * prior.inertia_kg_m2 - matrix[:, 3] * prior.gravity_sin_nm - matrix[:, 4] * prior.gravity_cos_nm
+    solution, condition, residual = _solve(matrix, residual_torque, [1, 2])
+    if condition > CONDITION_LIMIT:
+        return replace(prior, rows=0, source=f"prior (friction fit ill-conditioned, cond {condition:.0f})")
+    return replace(prior, viscous_nm_s_rad=max(0.0, float(solution[1])), coulomb_nm=max(0.0, float(solution[2])), rows=int(len(torque)),
+                   residual_nm=residual, condition=condition, source="identified friction (J, gravity from the prior; gravity dropped (not excited))", ci95={})  # fmt: skip
 
 
 def prediction_gap(predicted: TierRecord, observed: TierRecord, joint: str, *, metric: str = "stop_p90_mrad", which: str = "after") -> float | None:

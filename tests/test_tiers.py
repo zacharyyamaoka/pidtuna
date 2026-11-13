@@ -142,3 +142,25 @@ def test_the_loop_a_sim_tier_on_a_wrong_model_then_bench_then_resim_predicts_the
     assert gap1 is not None and gap2 is not None
     # measured: 0.69 -> 1.10; with the blend switched off (re-identification a no-op) 0.69 -> 0.69, so the log gap must at least halve
     assert abs(math.log(gap2)) < 0.5 * abs(math.log(gap1)), (gap1, gap2)
+
+
+def test_friction_fit_recovers_coulomb_with_a_known_inertia_and_refuses_one_direction():
+    from pidtuna.types import Tape
+
+    servo, truth = demo_joint("lever")
+    plant = ServoSim(servo, truth)
+    # slow constant-speed sweeps, as a homing seek or a jog: both directions, long legs
+    jog = Tape(name="jog", kind="waypoints", legs=((0.2, 2.0, 0.3), (-0.2, 4.0, 0.3), (0.0, 2.0, 0.3)), motion_class="jog")
+    traces = [plant.run(jog, servo.as_found)]
+    prior = PlantModel(inertia_kg_m2=truth.inertia_kg_m2, viscous_nm_s_rad=0.0, coulomb_nm=0.0, gravity_sin_nm=truth.gravity_sin_nm, rows=100)
+    fit = tiers.identify_friction(traces, prior)
+    assert fit.rows > 50 and fit.source.startswith("identified friction")
+    assert fit.coulomb_nm == pytest.approx(truth.coulomb_nm, rel=0.35), (fit.coulomb_nm, truth.coulomb_nm)
+    assert fit.inertia_kg_m2 == prior.inertia_kg_m2  # never fitted here
+    one_way = Tape(name="up", kind="waypoints", legs=((0.2, 3.0, 0.3),), motion_class="jog")
+    trace = plant.run(one_way, servo.as_found)
+    keep = trace.t - trace.t[0] < 3.2  # the outbound leg only (the tape returns to its start afterwards)
+    outbound = replace(trace, t=trace.t[keep], q=trace.q[keep], qd=trace.qd[keep], tau_nm=trace.tau_nm[keep], q_target=trace.q_target[keep],
+                       qd_target=trace.qd_target[keep], tau_ff_nm=trace.tau_ff_nm[keep])  # fmt: skip
+    refused = tiers.identify_friction([outbound], prior)
+    assert refused.rows == 0 and refused.source.startswith("prior")
