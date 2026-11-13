@@ -47,14 +47,16 @@ def test_seed_servo_centres_the_guard_on_the_previous_pick_and_keeps_the_as_foun
     pick_kp, pick_kd = as_found.kp * 20.0, as_found.kd * 0.1  # far outside the default 0.25-2x guard, both ways
     sim = tiers.record("sim", {servo.name: _proposal(kp=pick_kp, kd=pick_kd)}, model_version="m1", data_source="simulated")
     seeded, seed = tiers.seed_servo(servo, sim)
-    low, high = seeded.envelope.gain_scale_range
+    kp_low, kp_high = seeded.envelope.gain_scale_range
+    kd_low, kd_high = seeded.envelope.kd_range
     assert seeded.gains == as_found  # before/after stays against what the joint runs now
-    assert low <= 0.5 * 0.1 + 1e-12 and high >= 2.0 * 20.0 - 1e-9  # the pick's octave each way
-    assert low <= 1.0 <= high  # and the as-found gains
+    assert kp_high >= 2.0 * 20.0 - 1e-9 and kd_low <= 0.5 * 0.1 + 1e-12  # the pick's octave each way, kp and kd on their own
+    assert kp_low <= 1.0 <= kp_high and kd_low <= 1.0 <= kd_high  # and the as-found gains
+    assert kd_high < 20.0  # kd's guard does not inherit kp's 40x (a shared scale would)
     assert math.isclose(seed.gains.kp, pick_kp) and math.isclose(seed.gains.kd, pick_kd)
     assert seed.feedforward.coulomb_nm == pytest.approx(0.1) and sim.digest in seed.label
     capped, capped_seed = tiers.seed_servo(servo, sim, ceiling=5.0)
-    assert capped.envelope.gain_scale_range[1] == 5.0
+    assert capped.envelope.gain_scale_range[1] == 5.0 and capped.envelope.kd_range[1] <= 5.0
     assert capped_seed.gains.kp == pytest.approx(5.0 * as_found.kp)  # the seed is clipped into the owner's ceiling
 
 
@@ -164,3 +166,13 @@ def test_friction_fit_recovers_coulomb_with_a_known_inertia_and_refuses_one_dire
                        qd_target=trace.qd_target[keep], tau_ff_nm=trace.tau_ff_nm[keep])  # fmt: skip
     refused = tiers.identify_friction([outbound], prior)
     assert refused.rows == 0 and refused.source.startswith("prior")
+
+
+def test_kd_scale_range_bounds_kd_on_its_own():
+    from pidtuna.types import Envelope
+
+    servo, _ = demo_joint("lever")
+    split = replace(servo, envelope=replace(servo.envelope, gain_scale_range=(0.5, 2.0), kd_scale_range=(0.5, 50.0)))
+    (kp_low, kp_high), (kd_low, kd_high) = split.gain_bounds()
+    assert kp_high == pytest.approx(2.0 * servo.gains.kp) and kd_high == pytest.approx(50.0 * servo.gains.kd)
+    assert Envelope().kd_range == Envelope().gain_scale_range  # unset: today's shared guard

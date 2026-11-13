@@ -193,6 +193,14 @@ class Envelope:
     max_torque_nm: float = 1.0
     origin_rad: float | None = None
     gain_scale_range: tuple[float, float] = (0.25, 2.0)
+    # kd's own guard (relative to the as-found kd); None = ``gain_scale_range``. WHY separate: a board flashed with a token kd
+    # (0.01 N.m.s/rev) and a working kp cannot reach a damped loop inside one shared scale without also allowing a kp far above
+    # anything the hardware has shown it tolerates; kp's ceiling is evidence about the structure, kd's about the noise budget.
+    kd_scale_range: tuple[float, float] | None = None
+
+    @property
+    def kd_range(self) -> tuple[float, float]:
+        return self.kd_scale_range or self.gain_scale_range
 
 
 @dataclass(frozen=True)
@@ -228,7 +236,8 @@ class Servo:
 
     def gain_bounds(self) -> tuple[tuple[float, float], tuple[float, float]]:
         low, high = self.envelope.gain_scale_range
-        return (self.gains.kp * low, self.gains.kp * high), (self.gains.kd * low, self.gains.kd * high)
+        kd_low, kd_high = self.envelope.kd_range
+        return (self.gains.kp * low, self.gains.kp * high), (self.gains.kd * kd_low, self.gains.kd * kd_high)
 
 
 @dataclass(frozen=True)

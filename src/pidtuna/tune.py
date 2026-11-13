@@ -280,7 +280,7 @@ def tune(servo: Servo, plant: Plant, goal: Goal | None = None, *, log: Log = _qu
     # WHY calibrate a delay per joint (a real geared joint): J read from torque falls as kd rises unless the state/torque
     # delay is modelled; the same chirp at two kd values (kp alike) is the measurement - kd-independence is the criterion
     chirp = next(tape for tape in tapes.identification(servo) if tape.kind == "chirp")
-    low, high = servo.envelope.gain_scale_range
+    low, high = servo.envelope.kd_range
     soft_kd, stiff_kd = max(low, DELAY_KD_SCALES[0]), min(high, DELAY_KD_SCALES[1])
     # WHY an anchor before each chirp: a chirp plays around wherever the joint is, and a geared servo walked ~41 mrad per relative
     # repeat; a no-motion waypoint tape first moves it to the absolute origin
@@ -415,7 +415,7 @@ def tune(servo: Servo, plant: Plant, goal: Goal | None = None, *, log: Log = _qu
     reachable = max((controller.gains.damping_ratio(model.inertia_kg_m2, model.viscous_nm_s_rad) for controller in grid), default=0.0)
     if clipped and reachable < goal.damping_ratio - 1e-3:
         notes.append(f"kd guard limits damping: at most zeta {reachable:.2f} within "
-                     f"{servo.envelope.gain_scale_range[1]:g}x the board's kd (as found zeta {zeta_found:.2f}). Writing a higher kd and re-running would let it reach {goal.damping_ratio}.")
+                     f"{servo.envelope.kd_range[1]:g}x the board's kd (as found zeta {zeta_found:.2f}). Writing a higher kd and re-running would let it reach {goal.damping_ratio}.")
     run_pass("gains", grid)
 
     gains_best = best()["controller"].gains

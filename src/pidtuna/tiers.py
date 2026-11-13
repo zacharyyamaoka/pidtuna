@@ -174,8 +174,8 @@ def next_tier(tier: str) -> str | None:
 def seed_servo(servo: Servo, previous: TierRecord, *, widen: tuple[float, float] = NEXT_TIER_WIDEN, ceiling: float | None = None) -> tuple[Servo, Controller]:
     """The next tier's servo and its seed from the previous tier's pick for this joint.
 
-    The servo keeps its as-found gains (the next tier's before/after stays against what the joint runs now); its guard is widened
-    so the search covers ``widen`` around the previous pick AND the as-found gains. ``ceiling`` caps the guard's top (a multiple
+    The servo keeps its as-found gains (the next tier's before/after stays against what the joint runs now); its kp and kd guards
+    are widened, each on its own, so the search covers ``widen`` around the previous pick AND the as-found gains. ``ceiling`` caps the guard's top (a multiple
     of the as-found gains), for a plant whose owner sets a hard limit; the seed is clipped into the guard.
     """
 
@@ -183,17 +183,19 @@ def seed_servo(servo: Servo, previous: TierRecord, *, widen: tuple[float, float]
         raise KeyError(f"{servo.name!r} has no proposal in the {previous.tier} record {previous.digest}")
     pick = previous.controller(servo.name)
     ratios = [pick.gains.kp / servo.gains.kp if servo.gains.kp > 0 else 1.0, pick.gains.kd / servo.gains.kd if servo.gains.kd > 0 else 1.0]
-    low, high = min(1.0, widen[0] * min(ratios)), max(1.0, widen[1] * max(ratios))
-    old_low, old_high = servo.envelope.gain_scale_range
-    low, high = min(low, old_low), max(high, old_high)
-    if ceiling is not None:
-        high = min(high, ceiling)
-    seeded = replace(servo, envelope=replace(servo.envelope, gain_scale_range=(low, high)))
+    old_kp, old_kd = servo.envelope.gain_scale_range, servo.envelope.kd_range
 
-    def clip(value: float, as_found: float) -> float:
-        return value if as_found <= 0 else min(max(value, low * as_found), high * as_found)
+    def around(ratio: float, old: tuple[float, float]) -> tuple[float, float]:
+        low, high = min(1.0, widen[0] * ratio, old[0]), max(1.0, widen[1] * ratio, old[1])
+        return low, (min(high, ceiling) if ceiling is not None else high)
 
-    seed = replace(pick, gains=replace(pick.gains, kp=clip(pick.gains.kp, servo.gains.kp), kd=clip(pick.gains.kd, servo.gains.kd)),
+    kp_range, kd_range = around(ratios[0], old_kp), around(ratios[1], old_kd)
+    seeded = replace(servo, envelope=replace(servo.envelope, gain_scale_range=kp_range, kd_scale_range=kd_range))
+
+    def clip(value: float, as_found: float, bounds: tuple[float, float]) -> float:
+        return value if as_found <= 0 else min(max(value, bounds[0] * as_found), bounds[1] * as_found)
+
+    seed = replace(pick, gains=replace(pick.gains, kp=clip(pick.gains.kp, servo.gains.kp, kp_range), kd=clip(pick.gains.kd, servo.gains.kd, kd_range)),
                    label=f"seed from {previous.tier} {previous.digest}")  # fmt: skip
     return seeded, seed
 
