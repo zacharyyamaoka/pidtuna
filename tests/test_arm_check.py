@@ -435,3 +435,31 @@ def test_a_run_with_no_stops_proves_nothing(monkeypatch):
     assert all(joint.tuned.gains != proposal for joint in result.joints.values()), result.notes
     blind = replace(result.before["a"], stops=0, stop_p90_mrad=math.nan)
     assert "no stop evidence" in rejections(blind, result.before["a"], Goal(), ringing_mrad=2.0, chatter_nm=1.0)
+
+
+def test_best_finishing_never_delivers_a_combination_that_tripped():
+    """2026-11-13, the full arm: the as-found arm tripped the coordinated check and the fallback reverted to it. best_finishing picks
+    the combination no joint's guard stopped, by least stop + tracking; a partner's "stopped (...)" is not its own trip."""
+
+    import math as _math
+
+    import numpy as _np
+
+    from pidtuna.arm import best_finishing, own_trip
+    from pidtuna.types import Controller as _C, Gains as _G, Score as _S, Tape as _T, Trace as _Tr
+
+    def trace(reason):
+        t = _np.zeros(3)
+        return _Tr(tape=_T("x", "hold", duration_s=1.0), controller=_C(_G(1.0, 0.1)), t=t, q=t, qd=t, tau_nm=t, q_target=t, qd_target=t,
+                   tau_ff_nm=t, torque_cap_nm=1.0, reason=reason)
+
+    def score(stop, tracking):
+        return _S(stop_p50_mrad=stop, stop_p90_mrad=stop, stop_max_mrad=stop, stops=3, tracking_rms_mrad=tracking, max_error_mrad=tracking, ringing_mrad=0.0,
+                  chatter_nm=0.0, saturation=0.0, overshoot=0.0, complete=True)
+
+    as_found = ({"a": "af", "b": "af"}, {"a": score(_math.nan, 300.0), "b": score(_math.nan, 50.0)}, {"a": [trace("travel")], "b": [trace("stopped (a travel)")]})
+    tuned = ({"a": "t", "b": "t"}, {"a": score(5.0, 4.0), "b": score(20.0, 10.0)}, {"a": [trace("complete")], "b": [trace("complete")]})
+    softer = ({"a": "s", "b": "s"}, {"a": score(9.0, 7.0), "b": score(40.0, 20.0)}, {"a": [trace("complete")], "b": [trace("complete")]})
+    assert own_trip(as_found[2]["a"]) and not own_trip(as_found[2]["b"])
+    assert best_finishing([as_found, softer, tuned], ["a", "b"]) is tuned
+    assert best_finishing([as_found], ["a", "b"]) is None

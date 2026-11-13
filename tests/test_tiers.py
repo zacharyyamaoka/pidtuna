@@ -58,6 +58,9 @@ def test_seed_servo_centres_the_guard_on_the_previous_pick_and_keeps_the_as_foun
     capped, capped_seed = tiers.seed_servo(servo, sim, ceiling=5.0)
     assert capped.envelope.gain_scale_range[1] == 5.0 and capped.envelope.kd_range[1] <= 5.0
     assert capped_seed.gains.kp == pytest.approx(5.0 * as_found.kp)  # the seed is clipped into the owner's ceiling
+    split, split_seed = tiers.seed_servo(servo, sim, ceiling=5.0, kd_ceiling=0.5)
+    assert split.envelope.gain_scale_range[1] == 5.0 and split.envelope.kd_range[1] == 0.5
+    assert split_seed.gains.kd <= 0.5 * as_found.kd + 1e-12
 
 
 def test_blend_weights_by_rows_and_keeps_unseen_gravity():

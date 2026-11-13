@@ -128,6 +128,24 @@ def _scores(traces: Mapping[str, Sequence[Trace]]) -> dict[str, Score]:
     return {name: score(runs) for name, runs in traces.items()}
 
 
+def own_trip(runs: Sequence[Trace]) -> bool:
+    """A run this joint's own guard stopped (its partners' traces say "stopped (<joint> <guard>)")."""
+
+    return any(not trace.complete and not trace.reason.startswith("stopped (") for trace in runs)
+
+
+def best_finishing(tried: Sequence[tuple[Mapping[str, Controller], Mapping[str, Score], Mapping[str, Sequence[Trace]]]], names: Sequence[str]):
+    """Among the combinations tried, the one whose runs no joint's guard stopped, with the least summed stop p90 + tracking RMS; None if
+    every one tripped. A NaN sum (a joint with no stops) never wins."""
+
+    def error_sum(item) -> float:
+        total = sum(item[1][name].stop_p90_mrad + item[1][name].tracking_rms_mrad for name in names)
+        return total if math.isfinite(total) else math.inf
+
+    finishing = [item for item in tried if not any(own_trip(item[2][name]) for name in names)]
+    return min(finishing, key=error_sum) if finishing else None
+
+
 def tune_arm(
     arm_plant: ArmPlant,
     goal: Goal | None = None,
@@ -231,9 +249,7 @@ def tune_arm(
         return sorted(out | moved if any(name not in moved for name in offenders) else out)
 
     def tripped(name: str, runs: Mapping[str, Sequence[Trace]]) -> bool:
-        """The joint's own guard stopped a run (its partners' traces say "stopped (<joint> <guard>)" and are not blamed for it)."""
-
-        return any(not trace.complete and not trace.reason.startswith("stopped (") for trace in runs[name])
+        return own_trip(runs[name])
 
     def offends(name: str, scores: Mapping[str, Score], combination: Mapping[str, Controller], runs: Mapping[str, Sequence[Trace]]) -> bool:
         joint_goal = goals.get(name, goal)
@@ -324,6 +340,20 @@ def tune_arm(
             kept = [name for name in offenders if controllers[name] == baseline[name]]
             notes.append(f"Still offending after {BACK_OFF_ROUNDS} back-offs: {', '.join(offenders)}; kept the best combination that leaves no joint worse than as found"
                          f"{' (as found: ' + ', '.join(kept) + ')' if kept else ''}.")
+        elif any(tripped(name, before_traces) for name in results):
+            # WHY (2026-11-13, a full arm whose as-found wrist could not follow a pick): "no joint worse than as found" cannot be judged
+            # against a run that tripped its guards, and reverting delivers gains that cannot finish the motion. Deliver the best
+            # combination that finishes, and say which gates it still misses.
+            best = best_finishing(tried, list(results))
+            if best is not None:
+                controllers, after, after_traces = best
+                missing = [name for name in results if offends(name, after, controllers, after_traces)]
+                notes.append(f"The as-found arm tripped its guards on the coordinated check, so 'no worse than as found' has no reference; delivered "
+                             f"the finishing combination with the least stop + tracking error. Still above a gate with the whole arm moving: "
+                             f"{', '.join(missing) or 'none'}.")
+            else:
+                controllers, after, after_traces = dict(baseline), before, before_traces
+                notes.append("Neither the as-found arm nor any combination tried finished the coordinated check: the whole arm stays as found.")
         else:
             controllers, after, after_traces = dict(baseline), before, before_traces
             notes.append(f"No combination tried left every joint at least as good as found with the whole arm moving ({', '.join(offenders)} offended): "
