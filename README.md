@@ -84,8 +84,31 @@ deployed:  fine_tune(servo, deployed, logs, twin) → drift, feedback-error-lear
 | `tune.py` | identify → sweep → refine → verify |
 | `arm.py` | tip-to-base per joint, then the arm together |
 | `finetune.py` | deployment: drift, feedback-error learning, twin trust region, canary |
+| `tiers.py` | sim → bench → deployed: provenance, seeding the next tier, re-identification from real traces, the ledger |
 | `config.py` | deployment record → Servo; result → proposal |
 | `plants/` | `servo_sim` (the moteus position loop, a two-mass gearbox), `mujoco_arm` (hinges, slides, passive joints, closed chains), demo joints and hidden truths for a UR5e, conveyor, gantry, five-bar and 2-9-motor hands |
+
+## Tiers: sim → bench → deployed, and back
+
+The same tuning runs three times against ever more real plants; every tier writes the same proposal, wrapped with where it came from.
+
+```text
+ SIM (twin from the description + identified models) ──seed──► BENCH (one joint, partners held) ──seed──► DEPLOYED (working poses)
+        ▲                                                            │                                        │
+        └────────────── reidentify: real traces re-fit each joint's model, blended into the prior by rows ◄───┘
+```
+
+```python
+from pidtuna import tiers
+sim = tiers.record("sim", {"elbow": proposal(result)}, model_version="arm-v2+m1", data_source="simulated")
+bench_servo, seed = tiers.seed_servo(servo, sim)            # guard centred on the sim pick, before/after vs the as-found gains
+update = tiers.reidentify("elbow", result.model, bench_traces, provenance=bench.provenance, version="m2")
+tiers.prediction_gap(sim, bench, "elbow", which="before")    # observed / predicted: 1.0 is a perfect model
+tiers.Ledger("ledger.jsonl").add(sim)                         # append-only; lineage(), latest(), model()
+```
+
+`tests/test_tiers.py::test_the_loop_...` runs the whole loop on one joint with a hidden truth: a SIM tier on a wrong model
+predicts the bench's as-found stop at 0.69x, the SIM tier after one re-identification at 1.10x.
 
 ## Tests
 
