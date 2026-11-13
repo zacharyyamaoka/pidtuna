@@ -41,6 +41,8 @@ def duration_s(tape: Tape) -> float:
         return tape.duration_s + CHIRP_HOLD_S
     if tape.kind == "hold":
         return tape.duration_s
+    if tape.kind == "samples":
+        return float(tape.legs[-1][0]) if tape.legs else 0.0
     raise ValueError(f"unknown tape kind {tape.kind!r}")
 
 
@@ -76,6 +78,14 @@ def render(tape: Tape, t: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarra
         return q, qd, np.where(active, qdd, 0.0)
     if tape.kind == "hold":
         return q, qd, qdd
+    if tape.kind == "samples":
+        # WHY a recorded reference (2026-11-13): sim vs real (gate 2) must replay the reference the real runner played - its ramps and
+        # holds, not a minimum-jerk stand-in. legs = (t s, q rad from the start, qd rad/s) rows; linear between rows, held after the last.
+        rows = np.asarray(tape.legs, float)
+        q = np.interp(t, rows[:, 0], rows[:, 1])
+        qd = np.interp(t, rows[:, 0], rows[:, 2])
+        qdd = np.gradient(qd, t) if len(t) > 1 else np.zeros_like(t)
+        return q, qd, qdd
     raise ValueError(f"unknown tape kind {tape.kind!r}")
 
 
@@ -87,6 +97,8 @@ def peak_speed(tape: Tape) -> float:
         return peak
     if tape.kind == "chirp":
         return tape.speed_rad_s
+    if tape.kind == "samples":
+        return float(max((abs(row[2]) for row in tape.legs), default=0.0))
     return 0.0
 
 
@@ -95,6 +107,8 @@ def reach(tape: Tape) -> float:
         return max((abs(target) for target, _, _ in legs_of(tape)), default=0.0)
     if tape.kind == "chirp":
         return tape.speed_rad_s / (2 * math.pi * max(min(tape.f0_hz, tape.f1_hz), 1e-6))
+    if tape.kind == "samples":
+        return float(max((abs(row[1]) for row in tape.legs), default=0.0))
     return 0.0
 
 
