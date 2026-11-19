@@ -389,6 +389,24 @@ def _run_job(job: tuple["ServoSim", Tape, Controller]) -> Trace:
 
 
 _POOLS: dict[int, ProcessPoolExecutor] = {}
+WORKERS_ENV = "PIDTUNA_WORKERS"
+
+
+def pool_workers(jobs: int) -> int:
+    """How many processes a batch of ``jobs`` tapes spreads over: the CPUs this process may run on, less two, at most 10 - and at most
+    ``$PIDTUNA_WORKERS`` when it is set.
+
+    WHY the affinity, not ``os.cpu_count()``: a process confined to six CPUs (``taskset``) on a 24-thread machine started ten workers
+    that could only fight over six. WHY the variable: a machine shared with a real-time job caps the pool without editing anything.
+    """
+
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except AttributeError:  # not on every platform
+        cpus = os.cpu_count() or 1
+    workers = min(jobs, max(1, cpus - 2), 10)
+    cap = os.environ.get(WORKERS_ENV, "").strip()
+    return max(1, min(workers, int(cap))) if cap else workers
 
 
 def _pool(workers: int) -> ProcessPoolExecutor:
@@ -427,7 +445,7 @@ class ServoSim:
 
     def run_many(self, jobs: list[tuple[Tape, Controller]]) -> list[Trace]:
         jobs = list(jobs)
-        workers = self.workers or min(len(jobs), max(1, (os.cpu_count() or 1) - 2), 10)
+        workers = self.workers or pool_workers(len(jobs))
         if len(jobs) <= 2 or workers <= 1:
             return [self.run(tape, controller) for tape, controller in jobs]
         payload = [(self, tape, controller) for tape, controller in jobs]

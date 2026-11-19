@@ -33,7 +33,6 @@ locals and one ``controller_tick`` call each cost less than a numpy call per qua
 from __future__ import annotations
 
 import math
-import os
 import zlib
 from collections.abc import Mapping
 from concurrent.futures.process import BrokenProcessPool
@@ -45,7 +44,7 @@ import numpy as np
 
 from .. import tapes as tape_math
 from ..types import TAU, Arm, Controller, PlantModel, Servo, Tape, Trace
-from .servo_sim import GAIN_SLACK, OVERSPEED_FACTOR, OVERSPEED_MARGIN_RAD_S, TRAVEL_MARGIN_RAD, _POOLS, _pool, controller_tick
+from .servo_sim import GAIN_SLACK, OVERSPEED_FACTOR, OVERSPEED_MARGIN_RAD_S, TRAVEL_MARGIN_RAD, _POOLS, _pool, controller_tick, pool_workers
 
 PREROLL_S = 0.5  # holding home under the controllers before t = 0 (gravity, friction and the payload reach equilibrium)
 PAYLOAD_SITE = "tool"
@@ -649,7 +648,7 @@ class ArmJointPlant:
 
     def run_many(self, jobs: list[tuple[Tape, Controller]]) -> list[Trace]:
         jobs = list(jobs)
-        workers = self.sim.workers or min(len(jobs), max(1, (os.cpu_count() or 1) - 2), 10)
+        workers = self.sim.workers or pool_workers(len(jobs))
         if len(jobs) <= 2 or workers <= 1:
             return [self.run(tape, controller) for tape, controller in jobs]
         payload = [(self, tape, controller) for tape, controller in jobs]
