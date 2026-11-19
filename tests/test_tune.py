@@ -264,15 +264,15 @@ class _SaturatesTheHeldOutPick:
 
     torque_sample_phase = 0.0
 
-    def __init__(self, sim):
-        self.sim, self.servo = sim, sim.servo
+    def __init__(self, sim, labels=("tuned",)):
+        self.sim, self.servo, self.labels = sim, sim.servo, tuple(labels)
 
     def with_seed(self, seed):
-        return _SaturatesTheHeldOutPick(self.sim.with_seed(seed))
+        return _SaturatesTheHeldOutPick(self.sim.with_seed(seed), self.labels)
 
     def run(self, tape, controller):
         trace = self.sim.run(tape, controller)
-        if controller.label == "tuned" and tape.name.endswith("-s1"):
+        if controller.label.startswith(self.labels) and tape.name.endswith("-s1"):
             trace = replace(trace, tau_nm=np.where(np.arange(len(trace.t)) % 10 == 0, trace.torque_cap_nm, trace.tau_nm))
         return trace
 
@@ -295,6 +295,53 @@ def test_a_pick_refused_on_held_out_falls_back_to_the_next_softer_candidate():
     finals = {event.label: event for event in result.log.find(stage="verify", kind="final")}
     assert any(label.startswith("runner-up") for label in finals) and finals["tuned"].gates["rejected"]
     assert result.after[servo.name].saturation <= Objective().max_saturation
+
+    # the second linear-actuator description: the runner-up (zeta 1.0, more kd) saturated on held-out too, and the start 2.3x softer came back
+    twice = _SaturatesTheHeldOutPick(ServoSim(servo, truth), labels=("tuned", "runner-up ("))
+    result = tune(servo, twice, Objective(repeats=1), feedforward=None, oracle=False)
+    finals = {event.label: event for event in result.log.find(stage="verify", kind="final")}
+    second = [label for label in finals if label.startswith("runner-up 2")]
+    assert second and result.gains[servo.name] == finals[second[0]].gains, (list(finals), result.notes)
+
+
+class _PassesOnlyBetweenTheGridLevels:
+    """A ServoSim on which only kp in (1.2, 2.2] x the as-found kp passes the gates: below it the stops land a hair past as found's (a
+    different controller that stops no better), above it every tape saturates. So only as found itself is admissible on the grid."""
+
+    torque_sample_phase = 0.0
+
+    def __init__(self, sim):
+        self.sim, self.servo = sim, sim.servo
+
+    def with_seed(self, seed):
+        return _PassesOnlyBetweenTheGridLevels(self.sim.with_seed(seed))
+
+    def run(self, tape, controller):
+        trace = self.sim.run(tape, controller)
+        ratio = controller.gains.kp / self.servo.gains.kp
+        if not tape.name.endswith(("-s0", "-s1")):  # the evaluation and held-out tapes only: the sweep's steps play as they are
+            return trace
+        if controller.gains != self.servo.gains and ratio <= 1.2:
+            holding = np.abs(trace.qd_target) < 1e-9
+            trace = replace(trace, q=trace.q + holding * 0.5)  # every stop 0.5 rad off: worse than as found
+        elif ratio > 2.2:
+            trace = replace(trace, tau_nm=np.where(np.arange(len(trace.t)) % 10 == 0, trace.torque_cap_nm, trace.tau_nm))
+        return trace
+
+    def run_many(self, jobs):
+        return [self.run(tape, controller) for tape, controller in jobs]
+
+
+def test_the_gap_above_an_admissible_as_found_is_bisected_too():
+    """The lever's second description: every grid candidate failed a gate - at the as-found bandwidth on stops, above it on saturation - so
+    only as found was admissible, the gap search saw no admissible candidate to start from, and the tune came back as found (regret 3.2)."""
+
+    servo, truth = demo_joint("lever", gain_scale_range=(0.5, 30.0))
+    result = tune(servo, _PassesOnlyBetweenTheGridLevels(ServoSim(servo, truth)), Objective(repeats=1), feedforward=None, oracle=False)
+    brackets = [event for event in result.log.find(stage="refine", kind="candidate") if event.data.get("pass") == "bracket"]
+    assert brackets, result.notes
+    ratio = result.gains[servo.name].kp / servo.gains.kp
+    assert 1.2 < ratio <= 2.2, (ratio, result.notes)
 
 
 class _RingsUnderTheSeed:

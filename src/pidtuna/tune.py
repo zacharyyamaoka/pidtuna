@@ -59,7 +59,8 @@ MIN_DAMPING = 0.5
 # the refine bisects a gap between an admissible level and the rejected level above it until the two are this close (1.12x in wn: 1.25x in kp)
 BRACKET_MIN_RATIO = 1.12
 BRACKET_STEPS = 5
-RUNNER_UP_STEP = 1.1  # verify's runner-up sits at least this much softer in wn than the pick
+RUNNER_UP_STEP = 1.1  # each of verify's runners-up sits at least this much softer in wn than the one before (the pick first)
+RUNNERS_UP = 2
 KD_CAP_TRIES = 3  # a chatter-only rung may hold kd (then lower it by the excess) this many times before the climb stops there
 
 Log = Callable[[str], None]
@@ -569,7 +570,9 @@ def tune(
              f"{servo.envelope.kd_range[1]:g}x the board's kd (as found zeta {zeta_found:.2f}). Writing a higher kd and re-running would let it reach {objective.damping_ratio}.")
     run_pass("gains", grid)
 
-    gap = admissible_gap([row for row in candidates if row["pass"] != "as found"])
+    # as found counts as the low end too: the lever's second description failed every grid candidate (stops at the as-found bandwidth,
+    # saturation above it), and a search that could not start from as found came back as found with regret 3.2
+    gap = admissible_gap(candidates)
     if gap is not None:
         # WHY bisect (the lever under a wide guard): the grid's levels went from wn 11 (admissible) to 32 rad/s (every candidate saturated)
         # while the best admissible gains sat near wn 27; a fixed grid jumps over exactly the region where a gate starts to bite
@@ -603,14 +606,19 @@ def tune(
     if fallback is not baseline and fallback not in finals:
         finals.append(fallback)
     if not kept:
-        # WHY a runner-up (the simulated linear actuator): the pick saturated 1.9 % on the evaluation tapes and 2.5 % on held-out, and with
+        # WHY runners-up (the simulated linear actuator): the pick saturated 1.9 % on the evaluation tapes and 2.5 % on held-out, and with
         # only the pick, the start and as found to choose from, verify fell back to a start 2.3x softer than candidates that had passed.
-        # The best admissible candidate at least RUNNER_UP_STEP softer in wn plays too, so a pick at a gate's edge falls back one step
-        softer = [row for row in candidates if not row["rejected"] and row["pass"] != "as found" and row["wn"] <= pick["wn"] / RUNNER_UP_STEP
-                  and all(row["controller"].gains != other.gains for other in finals + [baseline])]  # fmt: skip
-        if softer:
+        # The best admissible candidates at least RUNNER_UP_STEP softer in wn than the pick, then than the first runner-up, play too, so a
+        # pick at a gate's edge falls back a step at a time (the second description's first runner-up tipped over as well)
+        ceiling_wn = pick["wn"]
+        for index in range(RUNNERS_UP):
+            softer = [row for row in candidates if not row["rejected"] and row["pass"] != "as found" and row["wn"] <= ceiling_wn / RUNNER_UP_STEP
+                      and all(row["controller"].gains != other.gains for other in finals + [baseline])]  # fmt: skip
+            if not softer:
+                break
             runner_up = min(softer, key=lambda row: row["cost"])
-            finals.append(replace(runner_up["controller"], label=f"runner-up ({runner_up['controller'].label})"))
+            finals.append(replace(runner_up["controller"], label=f"runner-up{'' if index == 0 else f' {index + 1}'} ({runner_up['controller'].label})"))
+            ceiling_wn = runner_up["wn"]
     played = evaluate(plant, [baseline] + finals, held_out, objective.repeats)
     before, before_traces = played[0]
     record.record("verify", name, "before", "as found on held-out tapes", gains=baseline.gains, tapes=held_out, score=before, traces=before_traces)
