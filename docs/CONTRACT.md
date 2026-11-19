@@ -74,6 +74,22 @@ For a simulated plant whose truth is known, `ideal` holds two numbers per joint:
 - **search ideal**: the best admissible PD a brute-force search finds on the true plant under the same feed-forward and gates — a
   ceiling no tuner can know. Regret = tuned cost / search-ideal cost − 1.
 
+**Amendment 1 (v2.1): "ideal" means ideal under the objective and rules the caller set, evaluated on the truth.** The first
+oracle run (pidtuna `531e216`, 4 of 26 cases passing) graded the tuner against gains the objective forbids, so this amendment
+redefines the ideal. The thresholds below are unchanged.
+- **The closed form uses the truth's own loop.** The true loop carries the plant's real sensor characteristics: its simulated
+  velocity noise, encoder count, delay and structural modes. No worst-case proxy is allowed: the lever's closed form used a 0.042 rad/s
+  quantization worst case where the sim's noise is 0.003 rad/s.
+- **The search ideal keeps only candidates that obey the same rules.** Candidates must pass the tuner's gates, have a damping ratio
+  inside the objective's band around `Objective.damping_ratio`, keep a gain margin of at least `Objective.gain_margin` on the true
+  loop, and pass every analytic bound (noise, encoder count, structural mode, linear range) on the true loop. It is the best PD the
+  rules allow. The closed form is that ideal's analytic prediction; on a one-joint plant whose cost falls as wn rises, the two
+  coincide.
+- **An arm joint's ideal also passes the coordinated arm check** the tuner applies (every joint moving together), so a back-off the
+  arm forces is not counted as regret.
+- **The identification regressor carries a position term** wherever the plant has a spring-like force (a linear axis on a spring,
+  gravity about a rest pose), so J is not read through the spring.
+
 Acceptance, per morphology, from a description whose model is wrong (inertia ×0.5–2, friction ×0–2, seeded noise): the tuned
 kp and kd land within 20 % of the closed-form ideal where one exists, and regret ≤ 0.15. Morphologies: actuator on a lever
 (pendulum), linear actuator (mass on a spring), RR arm (2 DOF), XY Cartesian (2 DOF), five-bar (2 DOF), Cartesian gantry
