@@ -54,6 +54,13 @@ STOP_FLOOR_MRAD = 0.05
 # quiet holds - a buzz you would hear, possibly a gearbox resonance starting; on hardware that is treated as a limit, not noise
 CHATTER_GROWTH = 2.0
 TRACKING_FLOOR_MRAD = 0.05
+# WHY 0.5: the analytic stage's floor (``LoopModel.min_damping``) - once kd is held to the noise budget, damping may fall to this, no lower
+MIN_DAMPING = 0.5
+# the refine bisects a gap between an admissible level and the rejected level above it until the two are this close (1.12x in wn: 1.25x in kp)
+BRACKET_MIN_RATIO = 1.12
+BRACKET_STEPS = 5
+RUNNER_UP_STEP = 1.1  # verify's runner-up sits at least this much softer in wn than the pick
+KD_CAP_TRIES = 3  # a chatter-only rung may hold kd (then lower it by the excess) this many times before the climb stops there
 
 Log = Callable[[str], None]
 
@@ -101,8 +108,10 @@ def cost(candidate: Score, reference: Score, objective: Objective) -> float:
     as 50 % wins and a useless 2.5 mN.m feed-forward got picked. A stop at 10 % of its allocation is as good as any smaller one.
     """
 
-    stop_floor = max(reference.stop_p90_mrad, 0.1 * (objective.stop_allocation_mrad or 0.0), STOP_FLOOR_MRAD)
-    tracking_floor = max(reference.tracking_rms_mrad, TRACKING_FLOOR_MRAD)
+    # WHY finite values only: a reference that never stopped (an as-found run that sagged past its travel) scores stop p90 NaN, and
+    # max(NaN, ...) is NaN - every candidate's cost came out NaN and none could beat it
+    stop_floor = max(value for value in (reference.stop_p90_mrad, 0.1 * (objective.stop_allocation_mrad or 0.0), STOP_FLOOR_MRAD) if math.isfinite(value))
+    tracking_floor = max(value for value in (reference.tracking_rms_mrad, TRACKING_FLOOR_MRAD) if math.isfinite(value))
     return objective.stop_weight * candidate.stop_p90_mrad / stop_floor + objective.tracking_weight * candidate.tracking_rms_mrad / tracking_floor
 
 
@@ -161,12 +170,16 @@ def evaluate(plant: Plant, controllers: Sequence[Controller], tape_set: Sequence
 def sweep(
     plant: Plant, servo: Servo, model: PlantModel, objective: Objective, *, wn_start: float, ringing_mrad: float, chatter_nm: float, log: Log = _quiet,
     feedforward: Feedforward | None = None, record: TuningLog | None = None,
-) -> tuple[list[dict[str, Any]], float | None, str]:
+) -> tuple[list[dict[str, Any]], float | None, str, dict[str, float | None]]:
     """Raise wn one guarded rung at a time on the step tape until the first sign of ringing (or the guard), every rung under
     ``feedforward`` (None: none). Each rung is recorded to ``record`` as it plays.
 
-    Returns (rows, wn of the first ringing rung or None, why the sweep stopped). If the starting rung already rings the
+    Returns (rows, wn of the first ringing rung or None, why the sweep stopped, limits). If the starting rung already rings the
     sweep walks DOWN instead, so a joint delivered with oscillating factory gains is also handled.
+
+    A rung that stops on chatter alone, grown like kd (``chatter_is_noise``), caps kd at the last quiet rung's (``limits["kd_cap"]``) and
+    the climb goes on with kd held there until a rung rings, the guard, or damping would fall below MIN_DAMPING (``limits["wn_damping"]``,
+    the last rung above it). The capped rung replays at once; the chatter row stays, marked ``superseded``.
     """
 
     zeta = objective.damping_ratio
@@ -174,10 +187,14 @@ def sweep(
     step_tape = tapes.within_torque(tapes.steps(servo), servo, model)
     ceiling, floor = gainlib.wn_ceiling(model, servo), gainlib.wn_floor(model, servo)
     rows: list[dict[str, Any]] = []
+    limits: dict[str, float | None] = {"kd_cap": None, "wn_damping": None}
 
     def rung(wn: float) -> dict[str, Any]:
         gains, zeta_effective = gainlib.guarded(model, servo, wn=wn, zeta=zeta)
-        controller = Controller(gains, ff, label=f"sweep wn {wn:.3g}")
+        if limits["kd_cap"] is not None and gains.kd > limits["kd_cap"]:
+            gains = replace(gains, kd=limits["kd_cap"])
+            zeta_effective = gainlib.bandwidth_of(gains, model)[1]
+        controller = Controller(gains, ff, label=f"sweep wn {wn:.3g}" + (" (kd held)" if limits["kd_cap"] is not None else ""))
         (result, traces), = evaluate(plant, [controller], [step_tape], 1)
         why = [name for name, hit in (("ringing", result.ringing_mrad > ringing_mrad), ("crossings", result.crossings >= SWEEP_MAX_CROSSINGS),
                                       ("aborted", not result.complete), ("chatter", result.chatter_nm > chatter_nm)) if hit]
@@ -191,7 +208,7 @@ def sweep(
         ringing = bool(why)
         row = {"wn": wn, "zeta": zeta_effective, "kp": controller.gains.kp, "kd": controller.gains.kd, "ringing_mrad": result.ringing_mrad, "crossings": result.crossings,
                "overshoot": result.overshoot, "zeta_seen": damping_from_overshoot(result.overshoot), "chatter_nm": result.chatter_nm,
-               "complete": result.complete, "rings": ringing, "why": why, "score": result, "traces": traces}
+               "complete": result.complete, "rings": ringing, "why": why, "score": result, "traces": traces, "kd_capped": limits["kd_cap"] is not None}
         rows.append(row)
         log(f"  sweep wn {wn:7.2f} rad/s  kp {controller.gains.kp:8.4g}  kd {controller.gains.kd:8.4g}  ringing {result.ringing_mrad:6.3f} mrad  "
             f"overshoot {100 * result.overshoot:5.1f} %  crossings {result.crossings}  chatter {1e3 * result.chatter_nm:.3g} mN.m  zeta {zeta_effective:.2f}"
@@ -202,20 +219,45 @@ def sweep(
                           data={"wn": wn, "zeta": zeta_effective, "rung": len(rows)}, traces=traces)  # fmt: skip
         return row
 
+    def damped_until() -> float:
+        """With kd held, the wn at which damping reaches MIN_DAMPING (inf before kd is capped)."""
+
+        cap = limits["kd_cap"]
+        return math.inf if cap is None else (cap + model.viscous_nm_s_rad) / (2.0 * MIN_DAMPING * model.inertia_kg_m2)
+
     wn = min(max(wn_start, floor), ceiling)
     if rung(wn)["rings"]:
         while wn / SWEEP_STEP >= floor * (1 - 1e-9) and len(rows) < SWEEP_MAX_RUNGS:
             wn /= SWEEP_STEP
             if not rung(wn)["rings"]:
-                return rows, wn * SWEEP_STEP, "rang at the start; walked down to the first quiet rung"
-        return rows, wn, "rings even at the gain guard's floor"
+                return rows, wn * SWEEP_STEP, "rang at the start; walked down to the first quiet rung", limits
+        return rows, wn, "rings even at the gain guard's floor", limits
     while len(rows) < SWEEP_MAX_RUNGS:
         if wn >= ceiling * (1 - 1e-9):
-            return rows, None, "reached the gain guard without ringing"
-        wn = min(wn * SWEEP_STEP, ceiling)
-        if rung(wn)["rings"]:
-            return rows, wn, "first ringing rung"
-    return rows, None, f"no ringing in {SWEEP_MAX_RUNGS} rungs"
+            return rows, None, "reached the gain guard without ringing", limits
+        if wn >= damped_until() * (1 - 1e-9):
+            limits["wn_damping"] = wn
+            return rows, None, f"kd held at the noise budget: damping would fall below {MIN_DAMPING}", limits
+        wn = min(wn * SWEEP_STEP, ceiling, damped_until())
+        row = rung(wn)
+        for _ in range(KD_CAP_TRIES):
+            if not (row["rings"] and chatter_is_noise(rows)):
+                break
+            # WHY: chatter that grew like kd is the kd x velocity-noise budget running out - a limit on DAMPING, not on bandwidth (the
+            # analytic stage's rule: kd held to the noise budget, damping falls, never below MIN_DAMPING). On the simulated conveyor and XY
+            # table the best admissible gains sat one rung past this one, at the same kp with less kd; stopping here capped kp there.
+            # First the last quiet rung's kd; if kp's own share of the noise still pushes the replay over, kd comes down by the excess
+            first = limits["kd_cap"] is None
+            limits["kd_cap"] = rows[-2]["kd"] if first else limits["kd_cap"] * 0.95 * chatter_nm / row["chatter_nm"]
+            row["superseded"] = True
+            log(f"  chatter grew like kd: hold kd at {limits['kd_cap']:.4g}{' (the last quiet rung' + chr(39) + 's)' if first else ''} and keep raising kp")
+            if wn > damped_until() * (1 + 1e-9):
+                limits["wn_damping"] = max((other["wn"] for other in rows if not other["rings"]), default=wn)
+                return rows, None, f"kd held at the noise budget: damping would fall below {MIN_DAMPING}", limits
+            row = rung(wn)
+        if row["rings"]:
+            return rows, wn, "first ringing rung" + (" with kd held at the noise budget" if limits["kd_cap"] is not None else ""), limits
+    return rows, None, f"no ringing in {SWEEP_MAX_RUNGS} rungs", limits
 
 
 def identification_scale(servo: Servo, model: PlantModel, gains: Gains | None = None) -> float:
@@ -260,13 +302,44 @@ def chatter_is_noise(rows: Sequence[dict[str, Any]]) -> bool:
     chatter too, but jumps - the delayed-joint oracle went from 6e-6 to 1.9 N.m in one rung. Within CHATTER_GROWTH x the kd ratio is noise.
     """
 
-    stops = [index for index, row in enumerate(rows) if row["rings"]]
-    if not stops or rows[stops[0]]["why"] != ["chatter"] or stops[0] == 0:
+    stops = [index for index, row in enumerate(rows) if row["rings"] and not row.get("superseded")]
+    if not stops or rows[stops[0]]["why"] != ["chatter"]:
         return False
-    stop, previous = rows[stops[0]], rows[stops[0] - 1]
+    quiet = [row for row in rows[: stops[0]] if not row["rings"]]
+    if not quiet:
+        return False  # nothing quiet to compare with: assume the worst
+    # the last QUIET rung (a kd-capped replay follows the chatter row it superseded, not a quiet one)
+    stop, previous = rows[stops[0]], quiet[-1]
     if previous["chatter_nm"] <= 0 or previous["kd"] <= 0:
         return False
     return stop["chatter_nm"] / previous["chatter_nm"] <= CHATTER_GROWTH * stop["kd"] / previous["kd"]
+
+
+def admissible_gap(rows: Sequence[dict[str, Any]]) -> tuple[float, float] | None:
+    """(wn of the best admissible candidate, the lowest wn above it) when every candidate above it was rejected and the two are more than
+    BRACKET_MIN_RATIO apart: a gap the grid jumped over, where the best admissible gains may lie. None otherwise."""
+
+    usable = [row for row in rows if not row["rejected"] and math.isfinite(row["wn"])]
+    if not usable:
+        return None
+    low = min(usable, key=lambda row: row["cost"])["wn"]
+    above = [row for row in rows if math.isfinite(row["wn"]) and row["wn"] > low * (1 + 1e-6)]
+    if not above or any(not row["rejected"] for row in above):
+        return None
+    high = min(row["wn"] for row in above)
+    return (low, high) if high / low > BRACKET_MIN_RATIO else None
+
+
+def bisect_gap(admissible: Callable[[float], bool], low: float, high: float, steps: int = BRACKET_STEPS) -> tuple[float, float]:
+    """Bisect [low, high] in log wn on ``admissible(wn)`` (True: some candidate there passes every gate), keeping low admissible and
+    high rejected, until the bracket is tighter than BRACKET_MIN_RATIO or ``steps`` run out."""
+
+    for _ in range(steps):
+        if high / low <= BRACKET_MIN_RATIO:
+            break
+        middle = math.sqrt(low * high)
+        low, high = (middle, high) if admissible(middle) else (low, middle)
+    return low, high
 
 
 def tune(
@@ -408,8 +481,9 @@ def tune(
 
     log(f"{name}: bandwidth sweep at zeta {objective.damping_ratio}")
     wn_seed = gainlib.bandwidth_of(seed, model)[0] if seed else None
-    sweep_rows, wn_onset, sweep_stop = sweep(plant, servo, model, objective, wn_start=wn_seed or wn_found, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm, log=log,
-                                             feedforward=ff, record=record)  # fmt: skip
+    sweep_rows, wn_onset, sweep_stop, sweep_limits = sweep(plant, servo, model, objective, wn_start=wn_seed or wn_found, ringing_mrad=ringing_mrad,
+                                                           chatter_nm=chatter_nm, log=log, feedforward=ff, record=record)  # fmt: skip
+    kd_cap = sweep_limits["kd_cap"]
     ceiling = gainlib.wn_ceiling(model, servo)
     # WHY from the last QUIET rung, not the first ringing one (the delayed-joint oracle): at ~100 Hz rows a
     # 30-60 Hz instability is only seen once it has started, one rung past the true limit; halving kp from the rung before it
@@ -419,10 +493,13 @@ def tune(
     # WHY no margin when only the torque chattered (a real geared joint at 2x kd): chatter is a noise limit (the kd buzz), not
     # an approach to instability; the last quiet rung is itself the limit, and halving kp below it threw away the as-found gains
     noise_only = bool(wn_onset) and chatter_is_noise(sweep_rows)
-    wn_max = min(wn_quiet / (1.0 if noise_only else math.sqrt(objective.gain_margin)), ceiling) if wn_onset else ceiling
+    wn_max = min(wn_quiet / (1.0 if noise_only else math.sqrt(objective.gain_margin)), ceiling) if wn_onset else min(sweep_limits["wn_damping"] or ceiling, ceiling)
     log(f"  {sweep_stop}; deploy wn <= {wn_max:.3g} rad/s")
     record.record("sweep", name, "limit", f"{sweep_stop}; deploy wn <= {wn_max:.3g} rad/s",
-                  data={"wn_onset": wn_onset, "wn_quiet": wn_quiet, "wn_max": wn_max, "wn_ceiling": ceiling, "noise_only": noise_only, "why": sweep_stop})  # fmt: skip
+                  data={"wn_onset": wn_onset, "wn_quiet": wn_quiet, "wn_max": wn_max, "wn_ceiling": ceiling, "noise_only": noise_only, "why": sweep_stop,
+                        "kd_cap": kd_cap})  # fmt: skip
+    if kd_cap is not None:
+        note(f"Torque chatter grew like kd: kd held at {kd_cap:.4g} (the noise budget) while kp kept rising; damping falls there, never below {MIN_DAMPING}.")
     if noise_only:
         note(f"The sweep stopped on torque chatter (the kd buzz), not ringing: gains capped at the last quiet rung, wn {wn_quiet:.3g} rad/s.")
     if wn_onset is None:
@@ -470,11 +547,20 @@ def tune(
     floor = gainlib.wn_floor(model, servo)
     levels = sorted({round(min(max(level, floor), wn_max), 6) for level in (wn_found, 0.6 * wn_max, 0.8 * wn_max, wn_max) + ((wn_seed,) if wn_seed else ())})
     zetas = sorted({round(objective.damping_ratio - 0.15, 3), objective.damping_ratio, round(objective.damping_ratio + 0.2, 3)})
+    def at(wn: float, zeta: float) -> tuple[Gains, float]:
+        """Guarded closed-form gains at (wn, zeta), kd held under the sweep's noise budget when it found one."""
+
+        gains, zeta_effective = gainlib.guarded(model, servo, wn=wn, zeta=zeta)
+        if kd_cap is not None and gains.kd > kd_cap:
+            gains = replace(gains, kd=kd_cap)
+            zeta_effective = gainlib.bandwidth_of(gains, model)[1]
+        return gains, zeta_effective
+
     grid, clipped = [], False
     for wn in levels:
         for zeta in zetas:
-            gains, zeta_effective = gainlib.guarded(model, servo, wn=wn, zeta=zeta)
-            clipped |= zeta_effective < zeta - 1e-3
+            gains, zeta_effective = at(wn, zeta)
+            clipped |= zeta_effective < zeta - 1e-3 and kd_cap is None
             if all(gains != controller.gains for controller in grid):
                 grid.append(Controller(gains, ff, label=f"wn {wn:.3g} zeta {zeta_effective:.2f}"))
     reachable = max((gainlib.bandwidth_of(controller.gains, model)[1] for controller in grid), default=0.0)
@@ -482,6 +568,19 @@ def tune(
         note(f"kd guard limits damping: at most zeta {reachable:.2f} within "
              f"{servo.envelope.kd_range[1]:g}x the board's kd (as found zeta {zeta_found:.2f}). Writing a higher kd and re-running would let it reach {objective.damping_ratio}.")
     run_pass("gains", grid)
+
+    gap = admissible_gap([row for row in candidates if row["pass"] != "as found"])
+    if gap is not None:
+        # WHY bisect (the lever under a wide guard): the grid's levels went from wn 11 (admissible) to 32 rad/s (every candidate saturated)
+        # while the best admissible gains sat near wn 27; a fixed grid jumps over exactly the region where a gate starts to bite
+        log(f"{name}: every candidate above wn {gap[0]:.3g} was rejected up to {gap[1]:.3g} rad/s: bisect the gap")
+
+        def admissible(wn: float) -> bool:
+            before = len(candidates)
+            run_pass("bracket", [Controller(gains, ff, label=f"wn {wn:.3g} zeta {zeta_effective:.2f}") for gains, zeta_effective in (at(wn, zeta) for zeta in zetas)])
+            return any(not row["rejected"] for row in candidates[before:])
+
+        bisect_gap(admissible, *gap)
 
     pick = best()
     kept = pick is baseline_row or pick["controller"].gains == baseline.gains
@@ -503,10 +602,25 @@ def tune(
     # means them without their integral - and that controller's own held-out run is its proof
     if fallback is not baseline and fallback not in finals:
         finals.append(fallback)
+    if not kept:
+        # WHY a runner-up (the simulated linear actuator): the pick saturated 1.9 % on the evaluation tapes and 2.5 % on held-out, and with
+        # only the pick, the start and as found to choose from, verify fell back to a start 2.3x softer than candidates that had passed.
+        # The best admissible candidate at least RUNNER_UP_STEP softer in wn plays too, so a pick at a gate's edge falls back one step
+        softer = [row for row in candidates if not row["rejected"] and row["pass"] != "as found" and row["wn"] <= pick["wn"] / RUNNER_UP_STEP
+                  and all(row["controller"].gains != other.gains for other in finals + [baseline])]  # fmt: skip
+        if softer:
+            runner_up = min(softer, key=lambda row: row["cost"])
+            finals.append(replace(runner_up["controller"], label=f"runner-up ({runner_up['controller'].label})"))
     played = evaluate(plant, [baseline] + finals, held_out, objective.repeats)
     before, before_traces = played[0]
     record.record("verify", name, "before", "as found on held-out tapes", gains=baseline.gains, tapes=held_out, score=before, traces=before_traces)
     gate = (1.0 - objective.min_improvement) * cost(before, before, objective)
+    if not math.isfinite(gate):
+        # WHY (the simulated hands): factory gains inside a finger's gravity load let it sag past its travel on every held-out tape, so as
+        # found has no stop to compare with and its cost is NaN; a NaN gate passed nothing and the joint came back as found. A final that
+        # finishes the tapes with stop evidence and passes every other gate beats a run that could not finish
+        gate = math.inf
+        note("As found did not finish the held-out tapes with stop evidence (no reference cost): any final that does, and passes every gate, beats it.")
     # WHY every rejection gate again, on held-out: a seed the search had rejected for ringing would come back at verify on cost
     # alone (14 mrad ringing against a 2 mrad limit) - and an aborted, saturated one too; and the deploy ceiling likewise
     passing, refused = [], []
@@ -531,9 +645,12 @@ def tune(
             _, chosen, after, after_traces = start
         if not kept and chosen is fallback:
             note(f"On held-out tapes the as-found gains with the integrator off (cost {cost(after, before, objective):.3g}) beat the search's pick: took them.")
+        elif not kept and chosen is not tuned and chosen.label.startswith("runner-up"):
+            note(f"On held-out tapes the search's pick was refused or beaten; delivered the {chosen.label} (cost {cost(after, before, objective):.3g}).")
         elif not kept and chosen is not tuned:
-            note(f"On held-out tapes the search's pick (cost {cost(played[1][0], before, objective):.3g}) was not {100 * objective.min_improvement:.0f} % "
-                 f"better than the analytic start (cost {cost(after, before, objective):.3g}): kept the analytic start.")
+            pick_refused = any(item.startswith("tuned:") for item in refused)
+            note(f"On held-out tapes the search's pick ({'refused' if pick_refused else f'cost {cost(played[1][0], before, objective):.3g}'}) was not "
+                 f"{100 * objective.min_improvement:.0f} % better than the analytic start (cost {cost(after, before, objective):.3g}): kept the analytic start.")
         elif kept and chosen is not fallback:
             note(f"The search kept the as-found gains, but the analytic start beat them on held-out tapes (cost {cost(after, before, objective):.2f} vs 1): took it.")
         tuned, kept = chosen, chosen is fallback
@@ -559,6 +676,7 @@ def tune(
         zeta_as_found=zeta_found,
         wn_onset=wn_onset,
         wn_max=wn_max,
+        kd_ceiling=kd_cap,
         sweep_stop=sweep_stop,
         torque_delay_ms=1e3 * delay,
         delay_calibration=delay_how,

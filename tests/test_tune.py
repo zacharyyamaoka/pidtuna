@@ -172,6 +172,129 @@ def test_a_chatter_stop_is_noise_only_when_it_grew_like_kd():
     assert not chatter_is_noise([quiet, blow_up])
     assert not chatter_is_noise([quiet, rang])
     assert not chatter_is_noise([buzz])  # nothing quiet to compare with: assume the worst
+    # the simulated conveyor: kd held at the last quiet rung's, the replay still chattered a hair over (4.86 vs 4.8 N) from kp's share -
+    # compared with the superseded chatter row instead of the last quiet rung, that read as an instability and halved kp
+    superseded = {"rings": True, "why": ["chatter"], "chatter_nm": 5.84, "kd": 2675.0, "superseded": True}
+    replay = {"rings": True, "why": ["chatter"], "chatter_nm": 4.86, "kd": 2225.0}
+    assert chatter_is_noise([{"rings": False, "why": [], "chatter_nm": 4.71, "kd": 2225.0}, superseded, replay])
+
+
+def _noisy_joint() -> tuple[Servo, ServoSim]:
+    """A stiff, frictionless, delay-free joint whose only limit is velocity noise: its torque chatter is kd x the noise, so the kd budget
+    runs out long before the loop gets near instability."""
+
+    truth = Truth(inertia_kg_m2=0.01, viscous_nm_s_rad=0.0, coulomb_nm=0.0, torque_bandwidth_hz=2000.0, velocity_filter_hz=2000.0,
+                  encoder_counts_per_output_rev=1e9, measurement_delay_s=0.0, velocity_noise_rad_s=0.05)  # fmt: skip
+    servo = Servo("noisy", Gains(0.01 * 60.0**2, 2 * 0.8 * 60.0 * 0.01), Envelope(travel_rad=0.5, max_speed_rad_s=5.0, max_torque_nm=5.0, origin_rad=0.0,
+                                                                              gain_scale_range=(0.05, 400.0)), 5.0)  # fmt: skip
+    return servo, ServoSim(servo, truth)
+
+
+def test_a_chatter_stop_caps_kd_not_the_bandwidth():
+    """Chatter that grew like kd is the noise budget for DAMPING running out, not the loop nearing instability (the analytic stage's rule:
+    kd held to the budget, damping falls, never below 0.5). On the simulated conveyor and XY table the best gains sat one rung past the
+    chatter stop at the same kp with less kd; the sweep must go on raising kp with kd held, and the grid must stay under that kd."""
+
+    from pidtuna.tune import MIN_DAMPING, sweep
+    from pidtuna.types import PlantModel
+
+    servo, plant = _noisy_joint()
+    model = PlantModel(inertia_kg_m2=0.01, viscous_nm_s_rad=0.0, coulomb_nm=0.0)
+    rows, onset, why, limits = sweep(plant, servo, model, Objective(), wn_start=60.0, ringing_mrad=1.0, chatter_nm=0.1)
+    first_chatter = next(index for index, row in enumerate(rows) if row["why"] == ["chatter"])
+    kd_cap = limits["kd_cap"]
+    assert kd_cap == pytest.approx(rows[first_chatter - 1]["kd"])  # the last quiet rung's kd
+    after = rows[first_chatter + 1 :]
+    assert after and all(row["kd"] <= kd_cap * (1 + 1e-9) for row in after)
+    quiet = max(row["wn"] for row in rows if not row["rings"])
+    # held at the rung below (1/1.2 of the chatter rung's kd), kd damps 0.5 at 0.8 / 0.5 / 1.2 = 1.33x the chatter rung's bandwidth
+    assert quiet >= 1.3 * rows[first_chatter]["wn"], (why, [(round(row["wn"], 1), round(row["kd"], 3), row["why"]) for row in rows])
+    assert min(row["zeta"] for row in after) >= MIN_DAMPING - 1e-9
+    assert onset is None and limits["wn_damping"] == pytest.approx(quiet)
+
+    result = tune(servo, plant, Objective(repeats=1), oracle=False)
+    verdict, tuned = result.verdicts["noisy"], result.gains["noisy"]
+    assert verdict["kd_ceiling"] is not None and tuned.kd <= verdict["kd_ceiling"] * (1 + 1e-9)
+    inertia = result.models["noisy"].inertia_kg_m2
+    # the deploy ceiling is past where the held kd still damps 0.8 - no longer the chatter rung
+    assert verdict["wn_max"] >= 1.25 * verdict["kd_ceiling"] / (2 * 0.8 * inertia), (verdict, result.notes)
+
+
+def test_a_gap_between_an_admissible_and_a_rejected_level_is_bisected():
+    """The lever: the grid's levels jump from wn 11 (admissible) to 32 rad/s (every candidate saturates) while the best admissible gains
+    sit near wn 27. The refine bisects that gap in log wn until the bracket is tight, keeping the admissible side."""
+
+    from pidtuna.tune import BRACKET_MIN_RATIO, admissible_gap, bisect_gap
+
+    rows = [{"wn": 11.4, "cost": 1.0, "rejected": []}, {"wn": 11.4, "cost": 0.9, "rejected": []}, {"wn": 31.9, "cost": 0.3, "rejected": ["saturates"]},
+            {"wn": 42.6, "cost": 0.2, "rejected": ["saturates"]}, {"wn": 53.2, "cost": 0.1, "rejected": ["saturates"]}]  # fmt: skip
+    assert admissible_gap(rows) == (11.4, 31.9)
+    assert admissible_gap(rows[:2] + [{"wn": 31.9, "cost": 0.95, "rejected": []}]) is None  # the level above passes: no gap to search
+    assert admissible_gap(rows[:2] + [{"wn": 12.0, "cost": 0.3, "rejected": ["saturates"]}]) is None  # already tight
+    tried = []
+    low, high = bisect_gap(lambda wn: tried.append(wn) or wn <= 27.0, 11.4, 31.9)
+    assert low <= 27.0 < high and high / low < BRACKET_MIN_RATIO and len(tried) <= 6
+
+
+def test_a_joint_its_as_found_gains_cannot_hold_still_gets_a_pick():
+    """Factory gains far inside a joint's gravity load let it sag past its travel on every held-out tape (the simulated hand's fingers):
+    that run has no stop to compare with, so its cost is NaN and every pick 'failed' a NaN gate - the joint came back as found. A pick
+    that finishes the tapes with stop evidence beats a run that could not finish."""
+
+    from pidtuna.analytic import LoopModel, analytic_controller
+    from pidtuna.types import PlantModel
+
+    priors = PlantModel(inertia_kg_m2=0.005, viscous_nm_s_rad=0.1, coulomb_nm=0.1, gravity_cos_nm=0.3, source="datasheet")
+    servo = Servo("sag", Gains(0.02, 0.002), Envelope(travel_rad=0.3, max_speed_rad_s=3.0, max_torque_nm=1.5, origin_rad=0.0, gain_scale_range=(0.5, 5000.0)),
+                  1.5, priors=priors)  # fmt: skip
+    truth = Truth(inertia_kg_m2=0.005, viscous_nm_s_rad=0.12, coulomb_nm=0.1, static_nm=0.12, gravity_cos_nm=0.3, torque_bandwidth_hz=800.0,
+                  velocity_noise_rad_s=0.003)  # fmt: skip
+    seed, _ = analytic_controller(priors, LoopModel(torque_cap_nm=1.5, travel=0.3), Objective())
+    result = tune(servo, ServoSim(servo, truth), Objective(repeats=1), seed=seed, oracle=False)
+    before, after = result.before["sag"], result.after["sag"]
+    assert not before.complete and before.stops == 0  # the premise: as found cannot finish the held-out tapes
+    assert result.gains["sag"] != servo.gains, result.notes
+    assert after.complete and after.stops > 0 and math.isfinite(after.stop_p90_mrad)
+    assert math.isfinite(cost(after, before, Objective()))  # a NaN reference stop no longer poisons every cost
+
+
+class _SaturatesTheHeldOutPick:
+    """A ServoSim on which the refine's pick (the controller ``tune`` labels "tuned") saturates every held-out tape: a pick at a gate's
+    edge on the evaluation tapes that tips over on fresh motion."""
+
+    torque_sample_phase = 0.0
+
+    def __init__(self, sim):
+        self.sim, self.servo = sim, sim.servo
+
+    def with_seed(self, seed):
+        return _SaturatesTheHeldOutPick(self.sim.with_seed(seed))
+
+    def run(self, tape, controller):
+        trace = self.sim.run(tape, controller)
+        if controller.label == "tuned" and tape.name.endswith("-s1"):
+            trace = replace(trace, tau_nm=np.where(np.arange(len(trace.t)) % 10 == 0, trace.torque_cap_nm, trace.tau_nm))
+        return trace
+
+    def run_many(self, jobs):
+        return [self.run(tape, controller) for tape, controller in jobs]
+
+
+def test_a_pick_refused_on_held_out_falls_back_to_the_next_softer_candidate():
+    """The simulated linear actuator: the pick saturated 1.9 % on the evaluation tapes and 2.5 % on held-out, and verify, holding only the
+    pick, the analytic start and as found, fell back to the start 2.3x softer than candidates that had passed. A softer runner-up plays
+    too, so a pick at a gate's edge falls back one step, not all the way."""
+
+    servo, truth = demo_joint("lever", gain_scale_range=(0.5, 6.0))
+    plant = _SaturatesTheHeldOutPick(ServoSim(servo, truth))
+    result = tune(servo, plant, Objective(repeats=1), feedforward=None, oracle=False)
+    gains = result.gains[servo.name]
+    picks = result.log.find(stage="refine", kind="pick")
+    assert picks and picks[-1].gains != servo.gains  # the premise: the refine picked something
+    assert gains not in (servo.gains, picks[-1].gains), result.notes
+    finals = {event.label: event for event in result.log.find(stage="verify", kind="final")}
+    assert any(label.startswith("runner-up") for label in finals) and finals["tuned"].gates["rejected"]
+    assert result.after[servo.name].saturation <= Objective().max_saturation
 
 
 class _RingsUnderTheSeed:
