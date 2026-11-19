@@ -28,7 +28,7 @@ from . import tapes as tape_math
 from .analytic import LoopModel, analytic_controller, loop_of_truth
 from .log import TuningLog
 from .score import hold_noise_mrad
-from .tune import RINGING_FLOOR_MRAD, cost, evaluate, rejections
+from .tune import RINGING_FLOOR_MRAD, cheapest, cost, evaluate, rejections
 from .types import AS_DESCRIBED, Controller, Feedforward, Gains, IdealResult, Objective, Plant, PlantModel, Score, Servo, Tape, Tuning, held_feedforward
 
 COARSE_STEP = 1.4  # wn ratio between coarse levels
@@ -184,10 +184,12 @@ def search_ideal(
                 record.record("ideal", servo.name, "candidate", controller.label, gains=controller.gains, tapes=tape_set, score=result,
                               gates={"rejected": reasons}, data={"wn": wn, "zeta": zeta, "cost": row["cost"], "grid": label})  # fmt: skip
 
-    # the as-found, tuned and closed-form gains are candidates too (the as-found already played: its row is the reference)
+    # the as-found, tuned and closed-form gains are candidates too (the as-found already played: its row is the reference, admissible
+    # only if it finished with stop evidence - a finger sagging past its travel is not an ideal)
     seen.add(servo.gains)
-    rows.append({"gains": servo.gains, "score": reference, "cost": cost(reference, reference, objective), "rejected": [], "wn": gainlib.bandwidth_of(servo.gains, model)[0],
-                 "zeta": gainlib.bandwidth_of(servo.gains, model)[1]})  # fmt: skip
+    rows.append({"gains": servo.gains, "score": reference, "cost": cost(reference, reference, objective),
+                 "rejected": rejections(reference, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm),
+                 "wn": gainlib.bandwidth_of(servo.gains, model)[0], "zeta": gainlib.bandwidth_of(servo.gains, model)[1]})  # fmt: skip
     if tuned is not None and tuned_score is not None and tuned not in seen:
         seen.add(tuned)
         reasons = rejections(tuned_score, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm)
@@ -195,12 +197,11 @@ def search_ideal(
                      "wn": gainlib.bandwidth_of(tuned, model)[0], "zeta": gainlib.bandwidth_of(tuned, model)[1]})  # fmt: skip
     play([gains for gains in (tuned, closed_form) if gains is not None], "named")
     play(_grid(model, servo, levels, COARSE_ZETAS), "coarse")
-    admissible = [row for row in rows if not row["rejected"]]
-    best = min(admissible, key=lambda row: row["cost"]) if admissible else rows[0]
+    best = cheapest(rows) or rows[0]
     play(_grid(model, servo, [min(max(best["wn"] * step, floor), ceiling) for step in FINE_WN],
                [max(0.05, best["zeta"] + step) for step in FINE_ZETA] if math.isfinite(best["zeta"]) else COARSE_ZETAS), "fine")  # fmt: skip
-    admissible = [row for row in rows if not row["rejected"]]
-    best = min(admissible, key=lambda row: row["cost"]) if admissible else rows[0]
+    admissible = [row for row in rows if not row["rejected"] and math.isfinite(row["cost"])]
+    best = cheapest(rows) or rows[0]
 
     tuned_row = next((row for row in rows if tuned is not None and row["gains"] == tuned), None)
     tuned_cost = tuned_row["cost"] if tuned_row is not None else math.nan

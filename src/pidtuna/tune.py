@@ -116,6 +116,16 @@ def cost(candidate: Score, reference: Score, objective: Objective) -> float:
     return objective.stop_weight * candidate.stop_p90_mrad / stop_floor + objective.tracking_weight * candidate.tracking_rms_mrad / tracking_floor
 
 
+def cheapest(rows: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """The admissible row (no ``rejected`` reasons) with the least FINITE cost, or None.
+
+    WHY finite only: an as-found run that never stopped costs NaN, every comparison with NaN is False, and min() kept whichever row came
+    first - the oracle's search ideal came back as that as-found run, cost NaN, with 25 admissible candidates beside it."""
+
+    usable = [row for row in rows if not row["rejected"] and math.isfinite(row["cost"])]
+    return min(usable, key=lambda row: row["cost"]) if usable else None
+
+
 def stop_ceiling_mrad(reference: Score, objective: Objective) -> float:
     """The worst stop p90 a pick may end at: the objective's allocation where it states one (or the reference's, if that is already worse),
     else no worse than the reference - never held below STOP_FLOOR_MRAD, the floor the cost already uses.
@@ -535,11 +545,12 @@ def tune(
                           data={"pass": pass_name, "wn": wn, "zeta": zeta, "cost": row["cost"]}, traces=traces[: len(eval_tapes)])  # fmt: skip
 
     def best() -> dict[str, Any]:
-        usable = [row for row in candidates if not row["rejected"]]
-        return min(usable, key=lambda row: row["cost"]) if usable else baseline_row
+        return cheapest(candidates) or baseline_row
 
-    candidates.append(baseline_row := {"pass": "as found", "controller": baseline, "score": reference, "cost": cost(reference, reference, objective), "rejected": [],
-                                       "wn": wn_found, "zeta": zeta_found})
+    # as found is a candidate like the rest: a run that did not finish with stop evidence is not admissible (its cost is NaN)
+    candidates.append(baseline_row := {"pass": "as found", "controller": baseline, "score": reference, "cost": cost(reference, reference, objective),
+                                       "rejected": rejections(reference, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm),
+                                       "wn": wn_found, "zeta": zeta_found})  # fmt: skip
     if seed:
         log(f"{name}: the analytic seed")
         run_pass("analytic", [Controller(seed, ff, label="analytic seed")])

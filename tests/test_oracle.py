@@ -93,3 +93,21 @@ def test_the_true_model_carries_a_real_spring_too():
     # a spring whose rest is off the origin loads the joint there: the loop's gravity load carries it
     offset = ServoSim(servo, replace(plant.truth, spring_nm_rad=2.5, spring_rest_rad=servo.envelope.origin_rad - 0.1))
     assert true_loop(offset, servo).gravity_load_nm == pytest.approx(true_loop(plant, servo).gravity_load_nm + 2.5 * 0.1)
+
+
+def test_an_as_found_that_cannot_finish_is_never_the_search_ideal():
+    """A finger whose factory gains let it sag past its travel scored stop p90 NaN; that as-found row sat first among the search's rows,
+    every comparison with NaN is False, and min() returned it - an 'ideal' with cost NaN, so no regret could be graded. A run that did
+    not finish with stop evidence is not admissible, and a NaN cost never wins."""
+
+    from pidtuna.types import Envelope, Gains, Servo
+    from pidtuna.plants.servo_sim import Truth
+
+    servo = Servo("sag", Gains(0.02, 0.002), Envelope(travel_rad=0.3, max_speed_rad_s=3.0, max_torque_nm=1.5, origin_rad=0.0, gain_scale_range=(0.5, 5000.0)), 1.5)
+    truth = Truth(inertia_kg_m2=0.005, viscous_nm_s_rad=0.12, coulomb_nm=0.1, static_nm=0.12, gravity_cos_nm=0.3, torque_bandwidth_hz=800.0,
+                  velocity_noise_rad_s=0.003)  # fmt: skip
+    plant = ServoSim(servo, truth)
+    closed, _ = closed_form_ideal(plant, servo, Objective())
+    result = search_ideal(servo, plant, Objective(repeats=1), feedforward=None, closed_form=closed)
+    assert result.search != servo.gains
+    assert math.isfinite(result.search_cost) and result.search_score.complete and result.search_score.stops > 0
