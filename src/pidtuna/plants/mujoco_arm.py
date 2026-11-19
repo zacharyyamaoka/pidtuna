@@ -628,8 +628,8 @@ class ArmJointPlant:
 
     @property
     def feedforward_terms(self) -> frozenset[str]:
-        """The box owns only Coulomb and viscous while gravity, link inertia and coupling ride in as the nominal model's
-        feed-forward; with that off (asked, or a closed chain) the box owns all four."""
+        """What a caller's per-joint feed-forward may carry: Coulomb and viscous only while gravity, link inertia and coupling ride in
+        as the nominal model's feed-forward; with that off (asked, or a closed chain) all four."""
 
         if self.sim.model_feedforward_active:
             return frozenset({"coulomb", "viscous"})

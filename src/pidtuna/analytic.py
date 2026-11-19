@@ -1,17 +1,17 @@
-"""The analytic starting point: gains and feed-forward from the robot's model alone, before the joint moves.
+"""The analytic starting point: PD gains from the robot's model alone, before the joint moves.
 
 The analytic answer sets the initial point; tuning on the real joint or a simulator then improves on it. The
 model is what the robot description already knows - a joint's inertia (CAD / mass matrix + rotor), its friction and gravity
 (datasheet, CAD) - and the loop is what the hardware is configured to be (command/measurement delay, current-loop bandwidth,
 velocity filter, control rate). From those:
 
-1. ``gain_margin`` - the loop L(s) = C(s) e^(-s delay) / (1 + s / w_torque) / (J s^2 + b s), C = kp + kd s / (1 + s / w_velocity),
+1. ``gain_margin`` - the loop L(s) = C(s) e^(-s delay) / (1 + s / w_torque) / (J s^2 + b s + k), C = kp + kd s / (1 + s / w_velocity),
    evaluated on a frequency grid: 1 / |L| where its phase first crosses -180 deg. The same loop model whose limit sits 6-27 %
    below a simulated joint's real onset (examples/validate.py check 2: conservative, the safe side).
-2. ``max_bandwidth`` - the largest natural frequency wn whose closed-form gains (kp = J wn^2, kd = 2 zeta wn J - b) keep a gain
+2. ``max_bandwidth`` - the largest natural frequency wn whose closed-form gains (kp = J wn^2 - k, kd = 2 zeta wn J - b) keep a gain
    margin >= 2 (6 dB: kp may double before the loop rings).
-3. ``analytic_controller`` - those gains plus the model's feed-forward: the point the tuner's identification, sweep and search
-   then start from, on the simulator or the real joint.
+3. ``analytic_controller`` - those PD gains: the point the tuner's identification, sweep and search then start from, on the simulator
+   or the real joint. No feed-forward: that is the model's job, handed to ``tune`` and held fixed there.
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ from typing import Any
 
 import numpy as np
 
-from .gains import closed_form
-from .types import Controller, Feedforward, Gains, Goal, PlantModel
+from .gains import bandwidth_of, closed_form
+from .types import Gains, Objective, PlantModel
 
 FREQUENCIES = np.logspace(-0.5, 5.0, 4000)  # rad/s
 
@@ -57,11 +57,11 @@ class LoopModel:
     gravity_load_nm: float | None = None
 
 
-def gain_margin(inertia: float, viscous: float, gains: Gains, loop: LoopModel) -> float:
+def gain_margin(inertia: float, viscous: float, gains: Gains, loop: LoopModel, stiffness: float = 0.0) -> float:
     s = 1j * FREQUENCIES
     velocity = s * np.exp(-s * 0.5 / loop.loop_hz) / (1.0 + s / (2 * math.pi * loop.velocity_filter_hz))
     controller = gains.kp + gains.kd * velocity
-    plant = 1.0 / ((1.0 + s / (2 * math.pi * loop.torque_bandwidth_hz)) * (inertia * s * s + viscous * s))
+    plant = 1.0 / ((1.0 + s / (2 * math.pi * loop.torque_bandwidth_hz)) * (inertia * s * s + viscous * s + stiffness))
     open_loop = controller * np.exp(-s * (loop.delay_s + 0.5 / loop.loop_hz)) * plant
     phase = np.unwrap(np.angle(open_loop))
     crossing = np.nonzero(phase < -math.pi)[0]
@@ -79,10 +79,9 @@ def candidate(model: PlantModel, loop: LoopModel, wn: float, zeta: float) -> Gai
 
 
 def limits(model: PlantModel, loop: LoopModel, gains: Gains, *, margin: float) -> dict[str, bool]:
-    wn = math.sqrt(gains.kp / model.inertia_kg_m2)
-    zeta = (gains.kd + model.viscous_nm_s_rad) / (2 * wn * model.inertia_kg_m2)
+    wn, zeta = bandwidth_of(gains, model)
     return {
-        "gain margin": gain_margin(model.inertia_kg_m2, model.viscous_nm_s_rad, gains, loop) >= margin,
+        "gain margin": gain_margin(model.inertia_kg_m2, model.viscous_nm_s_rad, gains, loop, model.stiffness_nm_rad) >= margin,
         "damping": zeta >= loop.min_damping - 1e-9,
         "quantization": not (loop.position_quantum_rad > 0 and math.isfinite(loop.torque_cap_nm))
         or gains.kp * loop.position_quantum_rad <= loop.quantum_fraction * loop.torque_cap_nm,
@@ -100,6 +99,9 @@ def max_bandwidth(model: PlantModel, loop: LoopModel, *, zeta: float, margin: fl
     def failing(wn: float) -> list[str]:
         return [name for name, ok in limits(model, loop, candidate(model, loop, wn, zeta), margin=margin).items() if not ok]
 
+    if model.stiffness_nm_rad > 0:
+        # WHY: below sqrt(k / J) a restoring spring alone holds the joint faster than wn (kp would be negative), so no gains reach it
+        wn_low = max(wn_low, math.sqrt(model.stiffness_nm_rad / model.inertia_kg_m2) * (1.0 + 1e-6))
     if failing(wn_low):
         return wn_low, f"even wn {wn_low} fails: {', '.join(failing(wn_low))}"
     if not failing(wn_high):
@@ -111,26 +113,22 @@ def max_bandwidth(model: PlantModel, loop: LoopModel, *, zeta: float, margin: fl
     return math.exp(low), ", ".join(failing(math.exp(high)))
 
 
-def analytic_controller(
-    model: PlantModel, loop: LoopModel, goal: Goal | None = None, *, feedforward: bool = True, coulomb_fraction: float = 1.0, wn_cap: float | None = None
-) -> tuple[Controller, dict[str, Any]]:
-    """The closed-form controller at the highest bandwidth the loop allows: gain margin >= ``goal.gain_margin``, kd inside the
+def analytic_controller(model: PlantModel, loop: LoopModel, objective: Objective | None = None, *, wn_cap: float | None = None) -> tuple[Gains, dict[str, Any]]:
+    """The closed-form PD gains at the highest bandwidth the loop allows: gain margin >= ``objective.gain_margin``, kd inside the
     noise budget (damping >= 0.5), kp x one count inside 1 % of the cap. ``wn_cap`` bounds it further (a guard, a structural mode).
 
-    The feed-forward is the model's own (Coulomb at ``coulomb_fraction``, viscous, inertia, gravity): what a description and a
-    datasheet give before any motion.
+    Returns (gains, info); ``info["label"]`` says where it stopped and why. Moves nothing and outputs no feed-forward.
     """
 
-    goal = goal or Goal()
-    wn, binding = max_bandwidth(model, loop, zeta=goal.damping_ratio, margin=goal.gain_margin)
+    objective = objective or Objective()
+    wn, binding = max_bandwidth(model, loop, zeta=objective.damping_ratio, margin=objective.gain_margin)
     if wn_cap is not None and wn_cap < wn:
         wn, binding = wn_cap, "the cap"
-    gains = candidate(model, loop, wn, goal.damping_ratio)
+    gains = candidate(model, loop, wn, objective.damping_ratio)
     zeta = (gains.kd + model.viscous_nm_s_rad) / (2 * wn * model.inertia_kg_m2)
-    ff = model.feedforward(coulomb_fraction) if feedforward else Feedforward(linear=model.linear)
-    info = {"wn": wn, "zeta": zeta, "binding": binding, "gain_margin": gain_margin(model.inertia_kg_m2, model.viscous_nm_s_rad, gains, loop),
-            "kp": gains.kp, "kd": gains.kd, "model_inertia": model.inertia_kg_m2}
-    return Controller(gains, ff, label=f"analytic (wn {wn:.3g}, zeta {zeta:.2f}, bound by {binding})"), info
+    info = {"wn": wn, "zeta": zeta, "binding": binding, "gain_margin": gain_margin(model.inertia_kg_m2, model.viscous_nm_s_rad, gains, loop, model.stiffness_nm_rad),
+            "kp": gains.kp, "kd": gains.kd, "model_inertia": model.inertia_kg_m2, "label": f"analytic (wn {wn:.3g}, zeta {zeta:.2f}, bound by {binding})"}
+    return gains, info
 
 
 def loop_of_truth(truth: Any, torque_cap_nm: float, *, travel: float = 0.0, structural_hz: float = 0.0) -> LoopModel:

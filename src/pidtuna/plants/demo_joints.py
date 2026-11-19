@@ -54,7 +54,7 @@ GEARBOX = {
 # needs, and a runner should refuse to guess the sign.
 ROTOR_PER_OUTPUT = {"lever": 10.0}
 
-# Each joint's stop-accuracy budget (stop p90, mrad) - the ``Goal.stop_allocation_mrad`` the ``pidtuna sim`` command tunes to.
+# Each joint's stop-accuracy budget (stop p90, mrad) - the ``Objective.stop_allocation_mrad`` the ``pidtuna sim`` command tunes to.
 STOP_ALLOCATION_MRAD = {"lever": 4.0}
 
 NAMES = ("lever", "conveyor")

@@ -1,5 +1,9 @@
-"""The auto-tuner's contracts: what goes in (a servo), what comes out (a tuned controller and its proof), and the one
-seam that touches an actuator (a plant).
+"""The auto-tuner's contracts: what goes in (a servo and the feed-forward it runs), what comes out (tuned PD gains, their proof and
+the tuning log), and the one seam that touches an actuator (a plant).
+
+WHY PD terms only: build the most accurate feed-forward model you can, then let feedback close the difference (two-degree-of-freedom
+control - the best feed-forward is the plant's inverse whatever the gains are). The feed-forward is the model's job and an INPUT here,
+held fixed for every run; the tuner owns kp and kd.
 
 Units are the joint's OUTPUT frame in SI: rad, rad/s, N.m; kp N.m/rad, kd N.m.s/rad, ki N.m/(rad.s) - or, on a linear axis
 (``Servo.axis == "linear"``), m, m/s, N; kp N/m, kd N.s/m (every "mrad" then reads "mm", every "N.m" reads "N"). Moteus stores its
@@ -15,16 +19,20 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .log import TuningLog
 
 TAU = 2.0 * math.pi
 
 
 @dataclass(frozen=True)
 class Gains:
-    """PD(+I) gains at the output, SI. The tuner's default never adds an integrator (the goal is fast, responsive motion)."""
+    """PID terms at the output, SI. The tuner returns PD only: ki 0 - or, on a board whose ki is set, that ki with ilimit 0
+    (``gains.board_spelling``: the same integrator-free controller)."""
 
     kp: float
     kd: float
@@ -32,6 +40,12 @@ class Gains:
     # moteus servo.pid_position.ilimit (N.m): the integral is held to +-ilimit. None = held only by the torque cap (the
     # sim's behaviour before ilimit was modelled); on a board ilimit 0 switches the integrator off whatever ki is.
     ilimit: float | None = None
+
+    @property
+    def integrates(self) -> bool:
+        """True when the integral term can act: ki set and ilimit not 0 (moteus holds the integral to +-ilimit)."""
+
+        return bool(self.ki) and self.ilimit != 0.0
 
     def scaled(self, kp_scale: float = 1.0, kd_scale: float = 1.0) -> Gains:
         return replace(self, kp=self.kp * kp_scale, kd=self.kd * kd_scale)
@@ -131,7 +145,7 @@ class Feedforward:
 
 @dataclass(frozen=True)
 class Controller:
-    """What the tuner chooses: feedback gains plus the feed-forward that rides with them."""
+    """What a plant plays: the gains under trial plus the feed-forward beside them (held fixed by the tuner, identical in every run)."""
 
     gains: Gains
     feedforward: Feedforward = field(default_factory=Feedforward)
@@ -158,12 +172,16 @@ class PlantModel:
     source: str = "identified"
     ci95: Mapping[str, tuple[float, float]] = field(default_factory=dict)
     linear: bool = False
+    # a spring-like term at the working point (N.m/rad; a linear axis N/m): a return spring, or a pendulum's gravity linearised there.
+    # The closed form subtracts it: kp = J wn^2 - k. 0 = none (an identified model never fits one).
+    stiffness_nm_rad: float = 0.0
 
     def feedforward(
         self, coulomb_fraction: float = 1.0, *, band_rad_s: float = 0.05, viscous: bool = True, inertia: bool = True, gravity: bool = True
     ) -> Feedforward:
-        """Feed-forward from this model. WHY its own band: the fit's tanh is near a sign (0.01 rad/s); a command's Coulomb
-        term is gentler (0.05 rad/s by default), so a stop is not kicked by a reference that barely moves."""
+        """A nominal feed-forward from this model, for a CALLER to pass in (the tuner holds it fixed and never fits one). WHY its own
+        band: the fit's tanh is near a sign (0.01 rad/s); a command's Coulomb term is gentler (0.05 rad/s by default), so a stop is not
+        kicked by a reference that barely moves."""
 
         return Feedforward(
             coulomb_nm=coulomb_fraction * self.coulomb_nm,
@@ -178,6 +196,11 @@ class PlantModel:
     @property
     def gravity_nm(self) -> float:
         return math.hypot(self.gravity_sin_nm, self.gravity_cos_nm)
+
+    def gravity_stiffness_at(self, q: float) -> float:
+        """d(gravity torque)/dq at ``q``: the spring a pendulum's gravity adds to the error dynamics (0 on a linear axis)."""
+
+        return 0.0 if self.linear else self.gravity_sin_nm * math.cos(q) - self.gravity_cos_nm * math.sin(q)
 
 
 @dataclass(frozen=True)
@@ -233,6 +256,11 @@ class Servo:
     @property
     def as_found(self) -> Controller:
         return Controller(self.gains, self.feedforward, label="as found")
+
+    def with_gains(self, gains: Gains) -> Servo:
+        """A new Servo running ``gains`` (the caller applies a tune's result; this one is left as it was)."""
+
+        return replace(self, gains=gains)
 
     def gain_bounds(self) -> tuple[tuple[float, float], tuple[float, float]]:
         low, high = self.envelope.gain_scale_range
@@ -324,14 +352,15 @@ class Score:
 
 
 @dataclass(frozen=True)
-class Goal:
-    """What 'great' means for one joint.
+class Objective:
+    """What 'great' means for one joint, set before tuning - above all the damping ratio: there is no "ideal" motion, so the caller states one.
 
-    ``stop_allocation_mrad``: the joint's stop-accuracy budget (stop p90), or None to only beat
-    today's controller. ``gain_margin``: deploy kp at most 1/margin of the kp where ringing started (2 = Ziegler-Nichols'
-    half, a 6 dB gain margin). ``tracking_slack``: a pick may track at most this much worse than the as-found controller
-    (10 %). ``ringing_mrad``: None = 3x the joint's own hold noise, so the threshold travels between
-    a 0.04 mrad quasi-direct drive and a 30 mrad geared servo.
+    ``stop_allocation_mrad``: the joint's stop-accuracy budget (stop p90), or None to only beat the as-found gains. ``gain_margin``:
+    deploy kp at most 1/margin of the kp where ringing started (2 = Ziegler-Nichols' half, a 6 dB gain margin). ``tracking_slack``: a
+    pick may track at most this much worse than the as-found gains (10 %). ``ringing_mrad``: None = 3x the joint's own hold noise, so
+    the threshold travels between a 0.04 mrad quasi-direct drive and a 30 mrad geared servo.
+
+    No feed-forward and no integrator field: the feed-forward is an input to ``tune`` held fixed, and ki is never tuned.
     """
 
     stop_allocation_mrad: float | None = None
@@ -341,15 +370,34 @@ class Goal:
     ringing_mrad: float | None = None
     max_saturation: float = 0.02
     max_chatter_fraction: float = 0.02
-    feedforward: bool = True
-    coulomb_fractions: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
-    integrator: bool = False
     repeats: int = 2
     stop_weight: float = 1.0
     tracking_weight: float = 1.0
     min_improvement: float = 0.10
     # WHY 2 mrad: an absolute ringing ceiling - however noisy the joint, a computed threshold never exceeds it
     ringing_cap_mrad: float = 2.0
+
+
+class _AsDescribed:
+    """The default feed-forward: what the description says the robot runs now (``Servo.feedforward``, zero unless stated)."""
+
+    def __repr__(self) -> str:
+        return "AS_DESCRIBED"
+
+
+AS_DESCRIBED: Any = _AsDescribed()
+
+
+def held_feedforward(choice: Feedforward | None | Any, servo: Servo) -> Feedforward:
+    """The feed-forward a tune holds fixed: ``AS_DESCRIBED`` -> ``servo.feedforward``; None -> none; a ``Feedforward`` -> itself."""
+
+    if choice is AS_DESCRIBED:
+        return servo.feedforward
+    if choice is None:
+        return Feedforward(linear=servo.linear)
+    if not isinstance(choice, Feedforward):
+        raise TypeError(f"a joint's feed-forward is a Feedforward or None, got {type(choice).__name__}")
+    return choice
 
 
 @runtime_checkable
@@ -365,25 +413,45 @@ class Plant(Protocol):
     def run(self, tape: Tape, controller: Controller) -> Trace: ...
 
 
+@dataclass(frozen=True)
+class IdealResult:
+    """The oracle for one joint of a plant whose truth is known (a sim): the ceiling a tune is measured against (``oracle.py``).
+
+    ``closed_form``: ``analytic_controller`` on the TRUE model and loop under the same objective - the gains a perfect description
+    would give (None when the truth has no closed form); ``closed_form_cost`` its cost where the guard lets it play. ``search``: the best
+    admissible PD a brute-force search found on the true plant under the same feed-forward, gates and tapes. Costs are against the
+    as-found gains on those tapes; ``regret`` = tuned_cost / search_cost - 1.
+    """
+
+    closed_form: Gains | None
+    search: Gains
+    search_cost: float
+    tuned_cost: float
+    regret: float
+    closed_form_cost: float | None = None
+    search_score: Score | None = None
+    candidates: int = 0
+    info: Mapping[str, Any] = field(default_factory=dict)
+
+
 @dataclass
-class TuneResult:
-    """Everything one servo's tune produced: the pick, the proof (before/after on held-out tapes) and how it got there."""
+class Tuning:
+    """Everything a tune returns, keyed by joint name (one joint for ``tune``, every joint for ``tune_arm``).
 
-    servo: Servo
-    model: PlantModel
-    baseline: Controller
-    tuned: Controller
-    before: Score
-    after: Score
-    sweep: list[dict[str, Any]]
-    candidates: list[dict[str, Any]]
-    verdict: dict[str, Any]
+    ``gains``: the PD terms - the ONLY thing tuned (``Servo.with_gains`` / ``Arm.with_gains`` apply them); ``before`` / ``after``: the
+    as-found and the tuned gains on held-out tapes under the same feed-forward; ``ideal``: the oracle where the plant knows its truth,
+    else None; ``log``: every event and trace. ``models`` (the identified joint: J and b map (wn, zeta) to (kp, kd)), ``verdicts`` (the
+    sweep's limits and thresholds) and ``notes`` explain the result; none of them carries a feed-forward.
+    """
+
+    gains: dict[str, Gains]
+    before: dict[str, Score]
+    after: dict[str, Score]
+    ideal: dict[str, IdealResult] | None
+    log: TuningLog
+    models: dict[str, PlantModel] = field(default_factory=dict)
+    verdicts: dict[str, dict[str, Any]] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
-    traces: dict[str, Sequence[Trace]] = field(default_factory=dict)
-
-    @property
-    def improved(self) -> bool:
-        return self.tuned != self.baseline
 
 
 @dataclass(frozen=True)
@@ -402,6 +470,14 @@ class Arm:
     def joint(self, name: str) -> Servo:
         return next(servo for servo in self.joints if servo.name == name)
 
+    def with_gains(self, gains: Mapping[str, Gains]) -> Arm:
+        """A new Arm whose named joints run ``gains`` (the rest keep theirs); this one is left as it was."""
+
+        unknown = set(gains) - {servo.name for servo in self.joints}
+        if unknown:
+            raise KeyError(f"no joint {sorted(unknown)} in {self.name}")
+        return replace(self, joints=tuple(servo.with_gains(gains[servo.name]) if servo.name in gains else servo for servo in self.joints))
+
     @property
     def home(self) -> dict[str, float]:
         return {servo.name: servo.envelope.origin_rad or 0.0 for servo in self.joints}
@@ -414,7 +490,8 @@ class ArmPlant(Protocol):
     ``joint(name, holds)`` is a ``Plant`` for one joint: its tapes play while every other joint holds home under ``holds``,
     and the nominal model's torque for the reference (gravity, link inertia, coupling) rides along as feed-forward - the
     level above the box. Its traces carry the TOTAL requested torque (so identification sees the whole inertia, which the
-    feedback must handle), and its ``feedforward_terms`` are only what a box owns: {"coulomb", "viscous"}.
+    feedback must handle), and its ``feedforward_terms`` are only what a box may add on top: {"coulomb", "viscous"} (a joint's own
+    gravity or inertia term there would be fed twice, so ``tune`` refuses one).
     """
 
     arm: Arm
@@ -422,13 +499,3 @@ class ArmPlant(Protocol):
     def joint(self, name: str, *, holds: Mapping[str, Controller]) -> Plant: ...
 
     def run_arm(self, tapes_by_joint: Mapping[str, Tape], controllers: Mapping[str, Controller]) -> dict[str, Trace]: ...
-
-
-@dataclass
-class ArmResult:
-    arm: Arm
-    joints: dict[str, TuneResult]
-    before: dict[str, Score]
-    after: dict[str, Score]
-    notes: list[str] = field(default_factory=list)
-    traces: dict[str, dict[str, Sequence[Trace]]] = field(default_factory=dict)  # "before" / "after" -> joint -> the check's runs

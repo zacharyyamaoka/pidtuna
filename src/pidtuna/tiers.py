@@ -2,10 +2,10 @@
 
     SIM       the twin built from the robot description and the identified joint models; every joint, any gain, no risk
     BENCH     one joint on the real robot, its partners held; the guard is centred on the SIM pick, not on the board's old gains
-    DEPLOYED  the assembled robot in its working poses (``finetune``: logs, feedback-error-learned feed-forward, canary)
+    DEPLOYED  the assembled robot in its working poses (``finetune``: logs, drift, a twin trust region over kp and kd, canary)
 
-Every tier writes the SAME proposal format (``config.proposal``: board keys, host feed-forward, identified model, before/after)
-wrapped in a ``TierRecord`` that says where it came from: the tier, the model version the plant ran, the data source and a UTC
+Every tier writes the SAME gains document per joint (``config.joint_document``, schema ``pidtuna/gains-1``: PD terms, board keys,
+the J and b they were mapped from, before/after) wrapped in a ``TierRecord`` that says where it came from: the tier, the model version the plant ran, the data source and a UTC
 stamp, plus the digest of the record that seeded it. The loop closes through ``reidentify``: a bench or deployed tier's traces
 re-fit each joint's model, the update is blended into the prior by evidence (rows), and the next SIM run uses the new model -
 so the sim's tuning improves as the model does, and ``prediction_gap`` measures whether it did.
@@ -29,9 +29,10 @@ from typing import Any
 import numpy as np
 
 from .identify import CONDITION_LIMIT, _solve, drift, identify, rows_of
-from .types import Controller, Feedforward, Gains, PlantModel, Servo, Trace
+from .types import Gains, PlantModel, Servo, Trace
 
-SCHEMA = "pidtuna/tier-1"
+# WHY tier-2: a tier-1 record carried proposal-1 documents (a host feed-forward beside the gains); tier-2 carries gains-1 documents
+SCHEMA = "pidtuna/tier-2"
 MODEL_SCHEMA = "pidtuna/model-update-1"
 TIERS = ("sim", "bench", "deployed")
 # WHY 0.5-2x around the previous tier's pick: the pick passed its own gates with a gain margin; the next tier re-searches its
@@ -91,7 +92,7 @@ class Provenance:
 
 @dataclass(frozen=True)
 class TierRecord:
-    """One tier's result: per joint, the proposal (``config.proposal``'s schema), under one provenance."""
+    """One tier's result: per joint, the gains document (``config.joint_document``'s schema), under one provenance."""
 
     provenance: Provenance
     joints: Mapping[str, Mapping[str, Any]]
@@ -120,24 +121,20 @@ class TierRecord:
     def tier(self) -> str:
         return self.provenance.tier
 
-    def controller(self, joint: str, which: str = "tuned") -> Controller:
-        """A joint's controller from its proposal (``which``: "tuned" or "baseline")."""
+    def gains(self, joint: str, which: str = "tuned") -> Gains:
+        """A joint's gains from its document (``which``: "tuned" or "as_found")."""
 
-        return controller_from_dict(self.joints[joint][which])
+        return gains_from_dict(self.joints[joint][which])
 
 
 def _digest(body: Mapping[str, Any]) -> str:
     return hashlib.sha256(_canonical(body).encode()).hexdigest()[:16]
 
 
-def controller_from_dict(document: Mapping[str, Any]) -> Controller:
-    """The inverse of ``config.controller_dict``."""
+def gains_from_dict(document: Mapping[str, Any]) -> Gains:
+    """The inverse of ``config.gains_dict``."""
 
-    gains = Gains(**{key: value for key, value in document["gains_si"].items() if key in ("kp", "kd", "ki", "ilimit")})
-    feedforward = document.get("feedforward") or {}
-    known = Feedforward.__dataclass_fields__
-    return Controller(gains=gains, feedforward=Feedforward(**{key: value for key, value in feedforward.items() if key in known}),
-                      label=document.get("label", ""))  # fmt: skip
+    return Gains(**{key: value for key, value in document["gains_si"].items() if key in ("kp", "kd", "ki", "ilimit")})
 
 
 def model_from_dict(document: Mapping[str, Any]) -> PlantModel:
@@ -149,7 +146,7 @@ def model_from_dict(document: Mapping[str, Any]) -> PlantModel:
 
 def record(
     tier: str,
-    proposals: Mapping[str, Mapping[str, Any]],
+    documents: Mapping[str, Mapping[str, Any]],
     *,
     model_version: str,
     data_source: str,
@@ -158,12 +155,13 @@ def record(
     notes: Sequence[str] = (),
     extra: Mapping[str, Any] | None = None,
 ) -> TierRecord:
-    """Wrap one tier's per-joint proposals (``config.proposal`` documents, keyed by joint) with their provenance."""
+    """Wrap one tier's per-joint gains documents (``config.joint_document``, keyed by joint; ``config.gains_document(...)["joints"]``)
+    with their provenance."""
 
     parent_digest = parent.digest if isinstance(parent, TierRecord) else parent
     provenance = Provenance(tier=tier, model_version=model_version, data_source=data_source, stamp=stamp or utc_stamp(),
                             parent=parent_digest, notes=tuple(notes))  # fmt: skip
-    return TierRecord(provenance=provenance, joints=dict(proposals), extra=dict(extra or {}))
+    return TierRecord(provenance=provenance, joints=dict(documents), extra=dict(extra or {}))
 
 
 def next_tier(tier: str) -> str | None:
@@ -172,8 +170,8 @@ def next_tier(tier: str) -> str | None:
 
 
 def seed_servo(servo: Servo, previous: TierRecord, *, widen: tuple[float, float] = NEXT_TIER_WIDEN, ceiling: float | None = None,
-               kd_ceiling: float | None = None) -> tuple[Servo, Controller]:
-    """The next tier's servo and its seed from the previous tier's pick for this joint.
+               kd_ceiling: float | None = None) -> tuple[Servo, Gains]:
+    """The next tier's servo and its seed gains from the previous tier's pick for this joint (``tune(..., seed=...)``).
 
     The servo keeps its as-found gains (the next tier's before/after stays against what the joint runs now); its kp and kd guards
     are widened, each on its own, so the search covers ``widen`` around the previous pick AND the as-found gains. ``ceiling`` caps
@@ -182,9 +180,9 @@ def seed_servo(servo: Servo, previous: TierRecord, *, widen: tuple[float, float]
     """
 
     if servo.name not in previous.joints:
-        raise KeyError(f"{servo.name!r} has no proposal in the {previous.tier} record {previous.digest}")
-    pick = previous.controller(servo.name)
-    ratios = [pick.gains.kp / servo.gains.kp if servo.gains.kp > 0 else 1.0, pick.gains.kd / servo.gains.kd if servo.gains.kd > 0 else 1.0]
+        raise KeyError(f"{servo.name!r} has no gains in the {previous.tier} record {previous.digest}")
+    pick = previous.gains(servo.name)
+    ratios = [pick.kp / servo.gains.kp if servo.gains.kp > 0 else 1.0, pick.kd / servo.gains.kd if servo.gains.kd > 0 else 1.0]
     old_kp, old_kd = servo.envelope.gain_scale_range, servo.envelope.kd_range
 
     def around(ratio: float, old: tuple[float, float], top: float | None) -> tuple[float, float]:
@@ -198,8 +196,7 @@ def seed_servo(servo: Servo, previous: TierRecord, *, widen: tuple[float, float]
     def clip(value: float, as_found: float, bounds: tuple[float, float]) -> float:
         return value if as_found <= 0 else min(max(value, bounds[0] * as_found), bounds[1] * as_found)
 
-    seed = replace(pick, gains=replace(pick.gains, kp=clip(pick.gains.kp, servo.gains.kp, kp_range), kd=clip(pick.gains.kd, servo.gains.kd, kd_range)),
-                   label=f"seed from {previous.tier} {previous.digest}")  # fmt: skip
+    seed = replace(pick, kp=clip(pick.kp, servo.gains.kp, kp_range), kd=clip(pick.kd, servo.gains.kd, kd_range))
     return seeded, seed
 
 

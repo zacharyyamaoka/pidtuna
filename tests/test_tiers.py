@@ -10,18 +10,19 @@ from dataclasses import replace
 import pytest
 
 from pidtuna import tapes, tiers
-from pidtuna.config import proposal
+from pidtuna.config import joint_document
 from pidtuna.plants.demo_joints import demo_joint
 from pidtuna.plants.servo_sim import ServoSim
 from pidtuna.tune import tune
-from pidtuna.types import Controller, Feedforward, Gains, Goal, PlantModel
+from pidtuna.types import Gains, Objective, PlantModel
 
 
-def _proposal(kp: float = 30.0, kd: float = 0.6, coulomb: float = 0.1, stop: float = 2.0) -> dict:
-    controller = {"label": "x", "gains_si": {"kp": kp, "kd": kd, "ki": 0.0, "ilimit": None}, "board": {},
-                  "feedforward": {"coulomb_nm": coulomb, "band_rad_s": 0.05}}  # fmt: skip
-    baseline = {"label": "as found", "gains_si": {"kp": 10.0, "kd": 0.3, "ki": 0.0, "ilimit": None}, "board": {}, "feedforward": None}
-    return {"schema": "pidtuna/proposal-1", "tuned": controller, "baseline": baseline, "after": {"stop_p90_mrad": stop}, "before": {"stop_p90_mrad": 5.0}}
+def _proposal(kp: float = 30.0, kd: float = 0.6, stop: float = 2.0) -> dict:
+    """A joint's gains-1 document, cut to what the tiers read."""
+
+    tuned = {"gains_si": {"kp": kp, "kd": kd, "ki": 0.0, "ilimit": None}, "board": {}}
+    as_found = {"gains_si": {"kp": 10.0, "kd": 0.3, "ki": 0.0, "ilimit": None}, "board": {}}
+    return {"joint": "j", "tuned": tuned, "as_found": as_found, "after": {"stop_p90_mrad": stop}, "before": {"stop_p90_mrad": 5.0}}
 
 
 def test_provenance_names_its_tier_model_and_data():
@@ -53,14 +54,13 @@ def test_seed_servo_centres_the_guard_on_the_previous_pick_and_keeps_the_as_foun
     assert kp_high >= 2.0 * 20.0 - 1e-9 and kd_low <= 0.5 * 0.1 + 1e-12  # the pick's octave each way, kp and kd on their own
     assert kp_low <= 1.0 <= kp_high and kd_low <= 1.0 <= kd_high  # and the as-found gains
     assert kd_high < 20.0  # kd's guard does not inherit kp's 40x (a shared scale would)
-    assert math.isclose(seed.gains.kp, pick_kp) and math.isclose(seed.gains.kd, pick_kd)
-    assert seed.feedforward.coulomb_nm == pytest.approx(0.1) and sim.digest in seed.label
+    assert isinstance(seed, Gains) and math.isclose(seed.kp, pick_kp) and math.isclose(seed.kd, pick_kd)  # PD gains only: no feed-forward rides along
     capped, capped_seed = tiers.seed_servo(servo, sim, ceiling=5.0)
     assert capped.envelope.gain_scale_range[1] == 5.0 and capped.envelope.kd_range[1] <= 5.0
-    assert capped_seed.gains.kp == pytest.approx(5.0 * as_found.kp)  # the seed is clipped into the owner's ceiling
+    assert capped_seed.kp == pytest.approx(5.0 * as_found.kp)  # the seed is clipped into the owner's ceiling
     split, split_seed = tiers.seed_servo(servo, sim, ceiling=5.0, kd_ceiling=0.5)
     assert split.envelope.gain_scale_range[1] == 5.0 and split.envelope.kd_range[1] == 0.5
-    assert split_seed.gains.kd <= 0.5 * as_found.kd + 1e-12
+    assert split_seed.kd <= 0.5 * as_found.kd + 1e-12
 
 
 def test_blend_weights_by_rows_and_keeps_unseen_gravity():
@@ -122,21 +122,21 @@ def test_the_loop_a_sim_tier_on_a_wrong_model_then_bench_then_resim_predicts_the
     from pidtuna.plants.servo_sim import Truth
 
     servo, truth = demo_joint("lever")
-    goal = Goal(stop_allocation_mrad=4.0, repeats=1)
+    goal = Objective(stop_allocation_mrad=4.0, repeats=1)
     wrong_truth = replace(truth, inertia_kg_m2=truth.inertia_kg_m2 * 2.5, coulomb_nm=truth.coulomb_nm * 0.3, static_nm=truth.static_nm * 0.3)
     assert isinstance(wrong_truth, Truth)
 
     def sim_record(model_truth, version, parent=None):
-        result = tune(servo, ServoSim(servo, model_truth, seed=3), goal)
-        return tiers.record("sim", {servo.name: proposal(result)}, model_version=version, data_source="simulated", parent=parent), result
+        result = tune(servo, ServoSim(servo, model_truth, seed=3), goal, oracle=False)
+        return tiers.record("sim", {servo.name: joint_document(result, servo)}, model_version=version, data_source="simulated", parent=parent), result
 
     sim1, result1 = sim_record(wrong_truth, "m1")
     bench_servo, seed = tiers.seed_servo(servo, sim1)
     real = ServoSim(bench_servo, truth, seed=11)  # the plant enforces the same widened guard the tuner searches
-    bench_result = tune(bench_servo, real, goal, seed=seed)
-    bench = tiers.record("bench", {servo.name: proposal(bench_result)}, model_version="m1", data_source="bench (hidden truth)", parent=sim1)
+    bench_result = tune(bench_servo, real, goal, seed=seed, oracle=False)
+    bench = tiers.record("bench", {servo.name: joint_document(bench_result, bench_servo)}, model_version="m1", data_source="bench (hidden truth)", parent=sim1)
     traces = [real.run(tape, servo.as_found) for tape in tapes.identification(servo)]
-    update = tiers.reidentify(servo.name, result1.model, traces, provenance=bench.provenance, version="m2", prior_rows=50)
+    update = tiers.reidentify(servo.name, result1.models[servo.name], traces, provenance=bench.provenance, version="m2", prior_rows=50)
     m = update.posterior
     refit_truth = replace(wrong_truth, inertia_kg_m2=m.inertia_kg_m2, viscous_nm_s_rad=m.viscous_nm_s_rad, coulomb_nm=m.coulomb_nm,
                           static_nm=m.coulomb_nm * truth.static_nm / truth.coulomb_nm if truth.coulomb_nm else m.coulomb_nm)  # fmt: skip

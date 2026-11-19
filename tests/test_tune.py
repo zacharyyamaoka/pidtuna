@@ -15,7 +15,7 @@ from pidtuna.plants.demo_joints import STOP_ALLOCATION_MRAD, demo_joint, demo_jo
 from pidtuna.plants.servo_sim import ServoSim, Truth, from_model
 from pidtuna.score import score
 from pidtuna.tune import cost, identification_scale, tune
-from pidtuna.types import Controller, Envelope, Feedforward, Gains, Goal, Servo
+from pidtuna.types import Controller, Envelope, Gains, Objective, Servo
 
 
 def _joint(name: str) -> tuple[Servo, Truth]:
@@ -105,31 +105,12 @@ def test_the_oracle_and_the_sim_agree_on_where_the_joint_goes_unstable():
 def test_the_sweep_stops_at_the_first_ringing_and_deploys_with_margin():
     limit = _analytic_limit()
     servo, plant = _delayed_joint()
-    result = tune(servo, plant, Goal())
-    onset, deployed = result.verdict["wn_onset"], result.verdict["wn_tuned"]
+    result = tune(servo, plant, Objective())
+    onset, deployed = result.verdicts["delayed"]["wn_onset"], result.verdicts["delayed"]["wn_tuned"]
     assert onset is not None
     assert 0.5 * limit <= onset <= 1.25 * limit  # the ladder steps 1.2x: at most one rung past the boundary
     assert deployed <= limit / math.sqrt(2.0) * (1 + 1e-6)  # kp at most half the critical kp
-    assert result.after.ringing_mrad < 0.05
-
-
-def test_a_geared_joint_takes_friction_feed_forward_and_halves_its_cost():
-    servo, truth = demo_joint("lever")
-    goal = Goal(stop_allocation_mrad=STOP_ALLOCATION_MRAD["lever"])
-    result = tune(servo, ServoSim(servo, truth), goal)
-    assert not result.tuned.feedforward.is_zero and result.tuned.feedforward.coulomb_nm > 0
-    assert cost(result.after, result.before, goal) < 0.5 * cost(result.before, result.before, goal)
-    assert result.after.stop_p90_mrad < result.before.stop_p90_mrad
-
-
-def test_feedback_alone_when_the_only_feed_forward_buys_nothing():
-    # a near-frictionless quasi-direct drive on a plant that can send only a Coulomb term (a runner's limit): nothing for FF to fix
-    servo, truth = _joint("low_friction")
-    truth = replace(truth, coulomb_nm=0.003, static_nm=0.003)
-    plant = ServoSim(servo, truth)
-    plant.feedforward_terms = frozenset({"coulomb"})
-    result = tune(servo, plant, Goal(stop_allocation_mrad=10.0))
-    assert result.tuned.feedforward.is_zero
+    assert result.after["delayed"].ringing_mrad < 0.05
 
 
 def test_tapes_stay_inside_every_envelope():
@@ -140,22 +121,29 @@ def test_tapes_stay_inside_every_envelope():
 
 
 def test_a_worn_joint_is_fine_tuned_from_its_own_logs():
+    """Commissioned, written, then worn (friction +40 %, inertia +25 %): the logs show the drift, and a twin trust region over kp and kd
+    alone (the feed-forward stays the model's job) proposes gains that beat the deployed ones on fresh motion, as the twin predicted."""
+
     servo, truth = _joint("light")
-    goal = Goal(stop_allocation_mrad=4.0)
-    commissioned = tune(servo, ServoSim(servo, truth), goal)
+    goal = Objective(stop_allocation_mrad=4.0)
+    commissioned = tune(servo, ServoSim(servo, truth), goal, oracle=False)
+    gains, model = commissioned.gains[servo.name], commissioned.models[servo.name]
+    deployed = servo.with_gains(gains)  # written to the board: the next session's guard is centred on the commissioned gains
     worn = replace(truth, coulomb_nm=1.4 * truth.coulomb_nm, static_nm=1.4 * truth.static_nm, viscous_nm_s_rad=1.3 * truth.viscous_nm_s_rad,
                    inertia_kg_m2=1.25 * truth.inertia_kg_m2)
-    worn_plant = ServoSim(servo, worn)
-    logged = [tapes.within_torque(tape, servo, commissioned.model) for seed in (10, 11, 12) for tape in tapes.evaluation(servo, seed=seed)]
-    logs = [worn_plant.run(tape, commissioned.tuned) for tape in logged]
-    proposal = fine_tune(servo, commissioned.tuned, logs, twin=lambda model: from_model(servo, model, template=truth), goal=goal,
-                         commissioning=commissioned.model, sample_phase=0.0)
-    assert proposal.changes
+    worn_plant = ServoSim(deployed, worn)
+    logged = [tapes.within_torque(tape, deployed, model) for seed in (10, 11, 12) for tape in tapes.evaluation(deployed, seed=seed)]
+    logs = [worn_plant.run(tape, Controller(gains)) for tape in logged]
+    proposal = fine_tune(deployed, gains, logs, twin=lambda fitted: from_model(deployed, fitted, template=truth), objective=goal, commissioning=model,
+                         sample_phase=0.0)  # fmt: skip
+    assert proposal.changes and isinstance(proposal.proposed, Gains) and proposal.proposed.ki == 0.0
     assert proposal.drift["coulomb"] > 0.25  # it saw the wear (truth +40 %)
-    fresh = [tapes.within_torque(tape, servo, commissioned.model) for seed in (20, 21) for tape in tapes.evaluation(servo, seed=seed)]
-    before = score([worn_plant.run(tape, commissioned.tuned) for tape in fresh])
-    after_traces = [worn_plant.run(tape, proposal.proposed) for tape in fresh]
-    assert cost(score(after_traces), before, goal) < 0.7 * cost(before, before, goal)
+    fresh = [tapes.within_torque(tape, deployed, model) for seed in (20, 21) for tape in tapes.evaluation(deployed, seed=seed)]
+    before = score([worn_plant.run(tape, Controller(gains)) for tape in fresh])
+    after_traces = [worn_plant.run(tape, Controller(proposal.proposed)) for tape in fresh]
+    # measured: 0.76 on fresh motion against a twin prediction of 0.75 (with a learned friction feed-forward it was < 0.7 - that is the
+    # model side's gain now, not the tuner's)
+    assert cost(score(after_traces), before, goal) < 0.85 * cost(before, before, goal)
     assert proposal.canary(after_traces, goal)["keep"]
 
 
@@ -173,22 +161,22 @@ def test_a_chatter_stop_is_noise_only_when_it_grew_like_kd():
 
 
 class _RingsUnderTheSeed:
-    """A ServoSim whose joint oscillates 5 mrad at 8 Hz during holds whenever the seed's feed-forward plays: small enough in
-    tracking that the seed still wins on cost, so only a ringing gate can refuse it."""
+    """A ServoSim on which the seed's gains track 2.5x closer than anything else but oscillate 5 mrad at 8 Hz during holds: the seed
+    wins on cost, so only a ringing gate can refuse it."""
 
     torque_sample_phase = 0.0
 
-    def __init__(self, sim, seed_coulomb_nm):
-        self.sim, self.servo, self.seed_coulomb_nm = sim, sim.servo, seed_coulomb_nm
+    def __init__(self, sim, seed_gains):
+        self.sim, self.servo, self.seed_gains = sim, sim.servo, seed_gains
 
     def with_seed(self, seed):
-        return _RingsUnderTheSeed(self.sim.with_seed(seed), self.seed_coulomb_nm)
+        return _RingsUnderTheSeed(self.sim.with_seed(seed), self.seed_gains)
 
     def run(self, tape, controller):
         trace = self.sim.run(tape, controller)
-        if controller.feedforward.coulomb_nm == self.seed_coulomb_nm:
+        if (controller.gains.kp, controller.gains.kd) == (self.seed_gains.kp, self.seed_gains.kd):
             holding = np.abs(trace.qd_target) < 1e-9
-            trace = replace(trace, q=trace.q + holding * 0.005 * np.sin(2 * np.pi * 8.0 * trace.t))
+            trace = replace(trace, q=trace.q_target + 0.4 * (trace.q - trace.q_target) + holding * 0.005 * np.sin(2 * np.pi * 8.0 * trace.t))
         return trace
 
     def run_many(self, jobs):
@@ -197,21 +185,17 @@ class _RingsUnderTheSeed:
 
 def test_verify_never_delivers_a_seed_the_gates_refuse():
     """A held-out verify choosing between pick and analytic start on cost alone would bring back a seed the search had rejected for
-    ringing (14 mrad against a 2 mrad limit), so every rejection gate applies at verify too. Here the
-    guard is narrow and the search has no feed-forward, so nothing beats as found - except the seed (its Coulomb feed-forward wins
-    on cost), which rings."""
-
-    from pidtuna.plants.servo_sim import ServoSim
-    from pidtuna.types import Controller, Feedforward
+    ringing (14 mrad against a 2 mrad limit), so every rejection gate applies at verify too. Here the guard is narrow, so nothing
+    beats as found by much - except the seed, which wins on cost and rings."""
 
     servo, truth = demo_joint("lever", gain_scale_range=(0.9, 1.1))
-    seed_coulomb = round(0.9 * truth.coulomb_nm, 6)
-    seed = Controller(servo.gains, Feedforward(coulomb_nm=seed_coulomb), label="analytic seed")
-    plant = _RingsUnderTheSeed(ServoSim(servo, truth), seed_coulomb)
-    goal = Goal(repeats=1, feedforward=False)
+    seed = servo.gains.scaled(1.05, 1.05)
+    plant = _RingsUnderTheSeed(ServoSim(servo, truth), seed)
+    goal = Objective(repeats=1)
     result = tune(servo, plant, goal, seed=seed)
-    assert result.tuned.feedforward.coulomb_nm != seed_coulomb, result.notes
-    assert result.after.ringing_mrad <= goal.ringing_cap_mrad
+    assert (result.gains[servo.name].kp, result.gains[servo.name].kd) != (seed.kp, seed.kd), result.notes
+    assert result.after[servo.name].ringing_mrad <= goal.ringing_cap_mrad
+    assert any(event.gates.get("rejected") and "rings" in "; ".join(event.gates["rejected"]) for event in result.log.find(stage="refine", kind="candidate"))
 
 
 def test_no_controller_above_the_sweeps_deploy_ceiling_is_delivered():
@@ -226,14 +210,14 @@ def test_no_controller_above_the_sweeps_deploy_ceiling_is_delivered():
                   gain_scale_range=(0.01, 100.0)), torque_limit_nm=10.0)  # fmt: skip
     described = PlantModel(inertia_kg_m2=0.020, viscous_nm_s_rad=0.0, coulomb_nm=0.0)
     loop = LoopModel(delay_s=0.002, torque_bandwidth_hz=150.0, velocity_filter_hz=300.0, loop_hz=4000.0, torque_cap_nm=10.0, travel=0.3)
-    seed, _ = analytic_controller(described, loop, Goal())
+    seed, _ = analytic_controller(described, loop, Objective())
     truth = Truth(inertia_kg_m2=0.010, viscous_nm_s_rad=0.0, coulomb_nm=0.0, measurement_delay_s=0.002, torque_bandwidth_hz=150.0,
                   velocity_filter_hz=300.0, velocity_noise_rad_s=0.0)  # fmt: skip
-    result = tune(servo, ServoSim(servo, truth), Goal(repeats=1), seed=seed)
-    ceiling = result.verdict["wn_max"]
-    assert seed.gains.natural_frequency(result.model.inertia_kg_m2) > ceiling  # the fixture's premise: the start sits above it
-    assert result.tuned.gains.natural_frequency(result.model.inertia_kg_m2) <= ceiling * (1 + 1e-6), result.notes
-    assert result.tuned.gains != servo.gains, result.notes  # and the tune still finds something under the ceiling (3x better tracking)
+    result = tune(servo, ServoSim(servo, truth), Objective(repeats=1), seed=seed)
+    ceiling, inertia = result.verdicts["j"]["wn_max"], result.models["j"].inertia_kg_m2
+    assert seed.natural_frequency(inertia) > ceiling  # the fixture's premise: the start sits above it
+    assert result.gains["j"].natural_frequency(inertia) <= ceiling * (1 + 1e-6), result.notes
+    assert result.gains["j"] != servo.gains, result.notes  # and the tune still finds something under the ceiling (3x better tracking)
 
 
 def test_the_stop_floor_never_loosens_an_explicit_allocation():
@@ -248,8 +232,8 @@ def test_the_stop_floor_never_loosens_an_explicit_allocation():
                      ringing_mrad=0.0, chatter_nm=0.0, saturation=0.0, overshoot=0.0, complete=True)  # fmt: skip
 
     gates = dict(ringing_mrad=2.0, chatter_nm=1.0)
-    assert any("stop p90" in reason for reason in rejections(scored(0.04, 1.0), scored(0.01, 10.0), Goal(stop_allocation_mrad=0.02), **gates))
-    assert not rejections(scored(0.008, 1.0), scored(0.0065, 3.0), Goal(), **gates)  # no allocation, under the floor
+    assert any("stop p90" in reason for reason in rejections(scored(0.04, 1.0), scored(0.01, 10.0), Objective(stop_allocation_mrad=0.02), **gates))
+    assert not rejections(scored(0.008, 1.0), scored(0.0065, 3.0), Objective(), **gates)  # no allocation, under the floor
 
 
 def test_a_run_with_a_broken_clock_is_not_complete():

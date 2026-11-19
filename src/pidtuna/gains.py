@@ -1,7 +1,8 @@
 """Closed-form gains from the identified model, and the friction verdict.
 
-The rule: treat the joint as J qdd + b qd = tau and pick PD so the error obeys
-qdd + 2 zeta wn qd + wn^2 q = 0, i.e. kp = J wn^2 and kd = 2 zeta wn J - b. The tuner works in (wn, zeta), not raw
+The rule: treat the joint as J qdd + b qd + k q = tau and pick PD so the error obeys
+qdd + 2 zeta wn qd + wn^2 q = 0, i.e. kp = J wn^2 - k and kd = 2 zeta wn J - b (k: a spring-like term, ``PlantModel.stiffness_nm_rad``,
+0 unless the model states one). Only J, b and k enter - never a feed-forward. The tuner works in (wn, zeta), not raw
 (kp, kd): bandwidth and damping mean the same thing on a 1e-4 kg.m2 direct drive and a 0.12 kg.m2 geared lever, so one
 search and one ringing rule serve every actuator.
 """
@@ -16,15 +17,18 @@ from .types import Gains, PlantModel, Servo
 
 
 def closed_form(model: PlantModel, *, wn: float, zeta: float, ki: float = 0.0) -> Gains:
-    """(kp, kd) at the output; kd never negative (the joint's own viscous friction may already over-damp it)."""
+    """(kp, kd) at the output; neither negative (a spring may already hold the joint at wn, its viscous friction over-damp it)."""
 
-    return Gains(kp=model.inertia_kg_m2 * wn**2, kd=max(0.0, 2.0 * zeta * wn * model.inertia_kg_m2 - model.viscous_nm_s_rad), ki=ki)
+    kp = max(0.0, model.inertia_kg_m2 * wn**2 - model.stiffness_nm_rad)
+    return Gains(kp=kp, kd=max(0.0, 2.0 * zeta * wn * model.inertia_kg_m2 - model.viscous_nm_s_rad), ki=ki)
 
 
 def bandwidth_of(gains: Gains, model: PlantModel) -> tuple[float, float]:
     """(wn, zeta) that ``gains`` give on this joint: what the board's current gains mean."""
 
-    return gains.natural_frequency(model.inertia_kg_m2), gains.damping_ratio(model.inertia_kg_m2, model.viscous_nm_s_rad)
+    stiffness = max(gains.kp, 0.0) + model.stiffness_nm_rad
+    wn = math.sqrt(max(stiffness, 0.0) / model.inertia_kg_m2)
+    return wn, (gains.kd + model.viscous_nm_s_rad) / (2.0 * wn * model.inertia_kg_m2) if wn > 0 else math.inf
 
 
 def within(gains: Gains, servo: Servo, *, slack: float = 1e-9) -> bool:
@@ -39,15 +43,34 @@ def clip(gains: Gains, servo: Servo) -> Gains:
 
 
 def wn_ceiling(model: PlantModel, servo: Servo) -> float:
-    """The highest wn whose kp = J wn^2 still sits inside the servo's gain guard (kd is clipped separately)."""
+    """The highest wn whose kp = J wn^2 - k still sits inside the servo's gain guard (kd is clipped separately)."""
 
     (_, kp_high), _ = servo.gain_bounds()
-    return math.sqrt(kp_high / model.inertia_kg_m2)
+    return math.sqrt(max(kp_high + model.stiffness_nm_rad, 0.0) / model.inertia_kg_m2)
 
 
 def wn_floor(model: PlantModel, servo: Servo) -> float:
     (kp_low, _), _ = servo.gain_bounds()
-    return math.sqrt(kp_low / model.inertia_kg_m2)
+    return math.sqrt(max(kp_low + model.stiffness_nm_rad, 0.0) / model.inertia_kg_m2)
+
+
+def board_spelling(gains: Gains, servo: Servo) -> Gains:
+    """Integrator-free ``gains`` as the servo's board can be sent them: on a board whose ki is not 0, the board's ki with ilimit 0.
+
+    WHY: a runner may not change ki per command, so a ki-0 controller on an integrating board would be refused at the first sweep rung.
+    moteus holds the integral to +-ilimit, so ilimit 0 switches it off whatever ki is - the same controller (no integrator: steady-state
+    error belongs in the feed-forward). Gains that already carry a ki, or a board without one, pass through unchanged.
+    """
+
+    if gains.ki or not servo.gains.ki:
+        return gains
+    return replace(gains, ki=servo.gains.ki, ilimit=0.0)
+
+
+def pd_of(gains: Gains, servo: Servo) -> Gains:
+    """Only the P and D terms of ``gains`` (any integrator dropped), in the servo board's spelling: what a tune may output."""
+
+    return board_spelling(Gains(kp=gains.kp, kd=gains.kd), servo)
 
 
 def guarded(model: PlantModel, servo: Servo, *, wn: float, zeta: float) -> tuple[Gains, float]:
@@ -57,20 +80,20 @@ def guarded(model: PlantModel, servo: Servo, *, wn: float, zeta: float) -> tuple
     zeta 0.8 within 2x of its kd; the sweep should still find what the guard allows and say kd is the bottleneck.
     """
 
-    gains = clip(closed_form(model, wn=wn, zeta=zeta), servo)
-    return gains, gains.damping_ratio(model.inertia_kg_m2, model.viscous_nm_s_rad)
+    gains = clip(board_spelling(closed_form(model, wn=wn, zeta=zeta), servo), servo)
+    return gains, bandwidth_of(gains, model)[1]
 
 
 def friction_verdict(model: PlantModel, gains: Gains, servo: Servo, *, allocation_mrad: float | None) -> dict[str, Any]:
-    """Can stiffness alone hold the stop allocation, or must friction be compensated?
+    """Can stiffness alone hold the stop allocation, or must the feed-forward model carry the friction?
 
     A PD stops anywhere inside tau_c / kp (measured on real joints). If the kp needed to shrink that band to the
-    allocation is above what the gain guard allows, feedback alone cannot meet the gate - feed-forward must. Only a hint for
-    the report: the search tries feed-forward either way and lets the gates decide.
+    allocation is above what the gain guard allows, feedback alone cannot meet the gate - the caller's feed-forward must. Only a
+    hint for the report: the tuner never adds a feed-forward term.
     """
 
     band_mrad = 1e3 * model.coulomb_nm / gains.kp if gains.kp > 0 else math.inf
-    out: dict[str, Any] = {"friction_band_mrad": band_mrad, "coulomb_nm": model.coulomb_nm, "allocation_mrad": allocation_mrad}
+    out: dict[str, Any] = {"friction_band_mrad": band_mrad, "allocation_mrad": allocation_mrad}
     if allocation_mrad:
         kp_needed = model.coulomb_nm / (allocation_mrad / 1e3)
         (_, kp_high), _ = servo.gain_bounds()

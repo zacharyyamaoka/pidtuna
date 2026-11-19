@@ -1,6 +1,6 @@
-"""Every kind of robot, three controllers each: factory gains, the analytic starting point, and the tuned result (virtual).
+"""Every kind of robot, three sets of gains each: factory, the analytic starting point, and the tuned result (virtual).
 
-    python examples/robots.py --out /tmp/pidtuna-robots [--only lever conveyor ...]      # needs pidtuna[arm]
+    python examples/robots.py --out /tmp/pidtuna-robots [--only lever conveyor ...] [--no-oracle]      # needs pidtuna[arm]
 
 It covers the actuator level and whole robots: a lever, a conveyor belt, a 6-axis arm, a cartesian gantry, a five-bar arm and
 robot hands of 2-9 motors - before and after for each, the analytic answer as the initial point, then tuning. All virtual.
@@ -8,9 +8,10 @@ robot hands of 2-9 motors - before and after for each, the analytic answer as th
 For each robot:
 - factory   the gains it ships with (deliberately conservative defaults, as a vendor or a first bring-up would set);
 - analytic  ``analytic.analytic_controller`` on what the DESCRIPTION knows (CAD / mass matrix, datasheet friction, the configured
-            loop and sensors) - computed before any tuning motion (its only motion: one second standing still under the factory gains);
+            loop and sensors) - computed before any tuning motion;
 - tuned     ``tune`` / ``tune_arm`` seeded with the analytic point: identify, sweep, refine, verify on the hidden true plant.
-All three play the same motion no tuner stage has seen (a single joint's evaluation tapes, seed 2; for a multi-joint robot, every joint's own pick-and-place
+All three run under the same feed-forward - the description's nominal model (``nominal_feedforward`` / ``arm_feedforwards``), held
+fixed - so they differ only in kp and kd, and all three play the same motion no tuner stage has seen (a single joint's evaluation tapes, seed 2; for a multi-joint robot, every joint's own pick-and-place
 tape at once, seed 202). Writes ``<out>/<robot>/summary.json`` and ``traces.npz`` per robot, and ``<out>/index.json``.
 """
 
@@ -32,24 +33,24 @@ from pidtuna.arm import coordinated_tapes, eased, tune_arm
 from pidtuna.plants.servo_sim import ServoSim
 from pidtuna.score import score
 from pidtuna.tune import evaluate, tune
-from pidtuna.types import Controller, Goal, PlantModel, Tape
+from pidtuna.types import Controller, Feedforward, Objective, PlantModel, Tape
 
 VIRTUAL_GUARD = (0.001, 1000.0)  # sim only: factory gains are deliberately soft; a finger joint's analytic point sits ~700x above them
-GOAL = Goal()
+GOAL = Objective()
 EVALUATION_SEED, ARM_EVALUATION_SEED = 2, 202  # held-out motion no tuner stage has seen
 # WHY no sensor noise in the analytic start: read from the hidden truth it would peek; measured over a standstill second it counts the
 # joint's own sag (the five-bar under a 2 kg payload) or settling ring (a 10 Hz, lightly damped hold) as noise, so a hidden load would
 # move the start. The descriptions here state no noise, so the start bounds none (LoopModel: 0 = unknown) - it is computed before
 # anything moves - and the tuner's identification and sweep meet the real noise. (The noise bound bound none of the 33 starts.)
 NO_STATED_NOISE = 0.0
-ARM_GOAL = Goal(repeats=1)
+ARM_GOAL = Objective(repeats=1)
 
 
 def _scores(traces) -> dict:
     return config.score_dict(score(traces))
 
 
-def bound_limits(model: PlantModel, loop: LoopModel, goal: Goal) -> dict[str, float | None]:
+def bound_limits(model: PlantModel, loop: LoopModel, goal: Objective) -> dict[str, float | None]:
     """Each analytic bound alone: the largest wn whose gains it passes (None: none below 5000 rad/s). The report draws these as
     the walls the analytic point stops at."""
 
@@ -97,30 +98,40 @@ def single_axis_setup(name: str):
     return servo, truth, nominal, loop, title, unit, description
 
 
-def single_axis(name: str, log=lambda _: None) -> tuple[dict, dict]:
-    """A lever (a gravity-loaded geared joint) or a conveyor belt: ServoSim, the description's model, three controllers."""
+def nominal_feedforward(nominal: PlantModel) -> Feedforward:
+    """The description's own feed-forward for a single axis: its nominal model's inertia, friction and gravity (never the hidden truth's)."""
+
+    return nominal.feedforward()
+
+
+def single_axis(name: str, log=lambda _: None, *, oracle: bool = True) -> tuple[dict, dict]:
+    """A lever (a gravity-loaded geared joint) or a conveyor belt: ServoSim, the description's model, three sets of gains."""
 
     servo, truth, nominal, loop, title, unit, description = single_axis_setup(name)
     analytic, info = analytic_controller(nominal, loop, GOAL)
-    log(f"== {title}: analytic start from the description: {analytic.label}, kp {analytic.gains.kp:.4g} kd {analytic.gains.kd:.4g}")
+    feedforward = nominal_feedforward(nominal)
+    log(f"== {title}: analytic start from the description: {info['label']}, kp {analytic.kp:.4g} kd {analytic.kd:.4g}")
     plant = ServoSim(servo, truth)
     started = time.time()
-    result = tune(servo, plant, GOAL, seed=analytic, log=log)
+    result = tune(servo, plant, GOAL, seed=analytic, feedforward=feedforward, log=log, oracle=oracle)
+    tuned, model = result.gains[servo.name], result.models[servo.name]
     # WHY seed 2: tune's own verify gate already chose between as found and the pick on seed 1; the comparison here must be motion
     # no stage of the tuner has seen
-    held = [tapes.within_torque(tape, servo, result.model) for tape in tapes.evaluation(servo, seed=EVALUATION_SEED)]
-    played = evaluate(plant, [servo.as_found, analytic, result.tuned], held, GOAL.repeats)
+    held = [tapes.within_torque(tape, servo, model) for tape in tapes.evaluation(servo, seed=EVALUATION_SEED)]
+    played = evaluate(plant, [Controller(gains, feedforward, label=label) for gains, label in ((servo.gains, "factory"), (analytic, "analytic"), (tuned, "tuned"))],
+                      held, GOAL.repeats)  # fmt: skip
     summary = {
         "robot": name, "title": title, "description": description, "unit": unit, "kind": "single axis", "seconds": time.time() - started,
+        "feedforward_held": asdict(feedforward),
         "joints": {servo.name: {
             "axis": servo.axis,
             "factory": {"gains": asdict(servo.gains), "score": _scores(played[0][1])},
-            "analytic": {"gains": asdict(analytic.gains), "feedforward": asdict(analytic.feedforward), "score": _scores(played[1][1]),
+            "analytic": {"gains": asdict(analytic), "score": _scores(played[1][1]),
                          "wn": info["wn"], "zeta": info["zeta"], "binding": info["binding"], "gain_margin": info["gain_margin"],
                          "bounds": bound_limits(nominal, loop, GOAL)},
-            "tuned": {"gains": asdict(result.tuned.gains), "feedforward": asdict(result.tuned.feedforward), "score": _scores(played[2][1]),
-                      "verdict": result.verdict, "notes": result.notes},
-            "model": {"nominal": config.model_dict(nominal), "identified": config.model_dict(result.model),
+            "tuned": {"gains": asdict(tuned), "score": _scores(played[2][1]), "verdict": result.verdicts[servo.name], "notes": result.notes,
+                      "ideal": config.ideal_dict((result.ideal or {}).get(servo.name))},
+            "model": {"nominal": config.model_dict(nominal), "identified": config.model_dict(model),
                       "truth": {"inertia": truth.inertia_kg_m2, "coulomb": truth.coulomb_nm, "viscous": truth.viscous_nm_s_rad,
                                 "gravity": math.hypot(truth.gravity_sin_nm, truth.gravity_cos_nm)}},
         }},
@@ -154,16 +165,16 @@ def _loop_of_joint(sim, servo, truth) -> LoopModel:
                      gravity_load_nm=sim.model_gravity(servo.name))  # the arm's feed-forward or the box's: it uses this joint's cap either way
 
 
-def arm_seeds(sim, arm, goal: Goal) -> tuple[dict, dict, dict, dict]:
-    """Per joint, the analytic start from what the DESCRIPTION knows: the robot model's inertia and (closed chains) gravity, the servo's
-    friction priors where its description has them (none otherwise), the configured loop - nothing measured, nothing moved. WHY a function
-    with a test: taking "datasheet" friction as a share of the hidden truth, doubling the hidden friction would move the start before
-    anything had moved."""
+def arm_seeds(sim, arm, goal: Objective) -> tuple[dict, dict, dict, dict]:
+    """Per joint, the analytic start (PD gains) from what the DESCRIPTION knows: the robot model's inertia and (closed chains) gravity, the
+    servo's friction priors where its description has them (none otherwise), the configured loop - nothing measured, nothing moved. WHY a
+    function with a test: taking "datasheet" friction as a share of the hidden truth, doubling the hidden friction would move the start
+    before anything had moved. Returns (seeds, infos, nominal models, bounds)."""
 
     seeds, infos, nominal, bounds = {}, {}, {}, {}
     for servo in arm.joints:
         terms = sim.joint(servo.name, holds={}).feedforward_terms
-        coulomb_only = "inertia" not in terms  # the robot model feeds gravity / link inertia one level up; the box adds friction only
+        coulomb_only = "inertia" not in terms  # the robot model feeds gravity / link inertia one level up
         # a closed chain has no model feed-forward one level up (ArmSim switches it off), so its box carries gravity: the description's
         # holding torque at home, as a pendulum through home (a slide: a constant force)
         gravity = 0.0 if coulomb_only else sim.model_gravity(servo.name)
@@ -174,12 +185,23 @@ def arm_seeds(sim, arm, goal: Goal) -> tuple[dict, dict, dict, dict]:
                            coulomb_nm=priors.coulomb_nm if priors else 0.0, gravity_sin_nm=gravity_sin, gravity_cos_nm=gravity_cos,
                            source="robot model + servo priors" if priors else "robot model (no friction in the description)", linear=servo.linear)
         loop = _loop_of_joint(sim, servo, sim.truths[servo.name])
-        seed, info = analytic_controller(model, loop, goal, feedforward=True)
+        seed, info = analytic_controller(model, loop, goal)
         bounds[servo.name] = bound_limits(model, loop, goal)
-        if coulomb_only:
-            seed = replace(seed, feedforward=replace(seed.feedforward, inertia_kg_m2=0.0, gravity_sin_nm=0.0, gravity_cos_nm=0.0))
         seeds[servo.name], infos[servo.name], nominal[servo.name] = seed, info, model
     return seeds, infos, nominal, bounds
+
+
+def arm_feedforwards(sim, arm, nominal: dict[str, PlantModel]) -> dict[str, Feedforward]:
+    """Per joint, the feed-forward its box adds, from the description's nominal model (``arm_seeds``' third value): friction only where
+    the robot model feeds gravity and link inertia one level up; the whole nominal model on a closed chain, where it cannot."""
+
+    out = {}
+    for servo in arm.joints:
+        feedforward = nominal[servo.name].feedforward()
+        if "inertia" not in sim.joint(servo.name, holds={}).feedforward_terms:
+            feedforward = replace(feedforward, inertia_kg_m2=0.0, gravity_sin_nm=0.0, gravity_cos_nm=0.0)
+        out[servo.name] = feedforward
+    return out
 
 
 def arm_setup(name: str):
@@ -222,42 +244,45 @@ def arm_setup(name: str):
     return ArmSim(arm, truths, **kwargs), path, payload, tool_site, title, unit, description
 
 
-def multi_joint(name: str, log=lambda _: None) -> tuple[dict, dict]:
-    """An arm-like robot in MuJoCo: per joint the analytic point from the NOMINAL model, tune_arm seeded with it, then every joint
-    playing its own held-out pick-and-place tape at once under factory / analytic / tuned controllers."""
+def multi_joint(name: str, log=lambda _: None, *, oracle: bool = True) -> tuple[dict, dict]:
+    """An arm-like robot in MuJoCo: per joint the analytic point from the NOMINAL model, tune_arm seeded with it under the description's
+    feed-forward, then every joint playing its own held-out pick-and-place tape at once under factory / analytic / tuned gains."""
 
     sim, path, payload, tool_site, title, unit, description = arm_setup(name)
     arm = sim.arm
     seeds, infos, nominal, bounds = arm_seeds(sim, arm, ARM_GOAL)
+    feedforwards = arm_feedforwards(sim, arm, nominal)
     for servo in arm.joints:
-        log(f"== {title} {servo.name}: analytic start from the description: {seeds[servo.name].label}, kp {seeds[servo.name].gains.kp:.4g} kd {seeds[servo.name].gains.kd:.4g}")
+        log(f"== {title} {servo.name}: analytic start from the description: {infos[servo.name]['label']}, kp {seeds[servo.name].kp:.4g} kd {seeds[servo.name].kd:.4g}")
     started = time.time()
-    result = tune_arm(sim, ARM_GOAL, seeds=seeds, log=log)
+    result = tune_arm(sim, ARM_GOAL, seeds=seeds, feedforward=feedforwards, log=log, oracle=oracle)
     # WHY not 101: tune_arm's coordinated back-off already looked at seed 101's tapes
     # eased per joint with its identified model, as the single-axis examples and every tuner stage play (arm.eased)
-    arm_tapes = eased(sim, coordinated_tapes(sim, seed=ARM_EVALUATION_SEED), {name: joint.model for name, joint in result.joints.items()})
-    factory = {servo.name: servo.as_found for servo in arm.joints}
-    tuned = {name_: joint.tuned for name_, joint in result.joints.items()}
-    played = {label: sim.run_arm(arm_tapes, controllers) for label, controllers in (("factory", factory), ("analytic", seeds), ("tuned", tuned))}
+    arm_tapes = eased(sim, coordinated_tapes(sim, seed=ARM_EVALUATION_SEED), result.models)
+    factory = {servo.name: Controller(servo.gains, feedforwards[servo.name], label="factory") for servo in arm.joints}
+    analytic = {servo.name: Controller(seeds[servo.name], feedforwards[servo.name], label="analytic") for servo in arm.joints}
+    tuned = {servo.name: Controller(result.gains[servo.name], feedforwards[servo.name], label="tuned") for servo in arm.joints}
+    played = {label: sim.run_arm(arm_tapes, controllers) for label, controllers in (("factory", factory), ("analytic", analytic), ("tuned", tuned))}
     # WHY the original workload too: the arm evaluation plays eased tapes; factory and tuned on the uneased tapes keep the results
     # comparable with any scored before tapes were eased
     raw_tapes = coordinated_tapes(sim, seed=ARM_EVALUATION_SEED)
     original = {label: sim.run_arm(raw_tapes, controllers) for label, controllers in (("factory", factory), ("tuned", tuned))}
     joints = {}
     for servo in arm.joints:
-        joint = result.joints[servo.name]
         info = infos[servo.name]
         joints[servo.name] = {
             "axis": servo.axis,
             "home": servo.envelope.origin_rad,
             "original_workload": {label: _scores(original[label][servo.name]) for label in original},
             "factory": {"gains": asdict(servo.gains), "score": _scores(played["factory"][servo.name])},
-            "analytic": {"gains": asdict(seeds[servo.name].gains), "feedforward": asdict(seeds[servo.name].feedforward), "score": _scores(played["analytic"][servo.name]),
+            "feedforward_held": asdict(feedforwards[servo.name]),
+            "analytic": {"gains": asdict(seeds[servo.name]), "score": _scores(played["analytic"][servo.name]),
                          "wn": info["wn"], "zeta": info["zeta"], "binding": info["binding"], "gain_margin": info["gain_margin"],
                          "bounds": bounds[servo.name]},
-            "tuned": {"gains": asdict(joint.tuned.gains), "feedforward": asdict(joint.tuned.feedforward), "score": _scores(played["tuned"][servo.name]),
-                      "verdict": joint.verdict, "notes": joint.notes},
-            "model": {"nominal": config.model_dict(nominal[servo.name]), "identified": config.model_dict(joint.model),
+            "tuned": {"gains": asdict(result.gains[servo.name]), "score": _scores(played["tuned"][servo.name]), "verdict": result.verdicts[servo.name],
+                      "notes": [note for note in result.notes if note.startswith(f"{servo.name}:")],
+                      "ideal": config.ideal_dict((result.ideal or {}).get(servo.name))},
+            "model": {"nominal": config.model_dict(nominal[servo.name]), "identified": config.model_dict(result.models[servo.name]),
                       "truth": {"inertia_note": "M(q)jj + armature of the TRUE model (payload in)"}},
         }
     summary = {"robot": name, "title": title, "description": description, "unit": unit, "kind": "multi joint", "seconds": time.time() - started,
@@ -306,12 +331,14 @@ def main(argv=None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--only", nargs="*", default=list(ROBOTS))
     parser.add_argument("--verbose", action="store_true", help="print the tuner's log")
+    parser.add_argument("--no-oracle", action="store_true", help="skip the oracle's brute-force search per joint (tuning.ideal)")
     arguments = parser.parse_args(argv)
     arguments.out.mkdir(parents=True, exist_ok=True)
     index = json.loads((arguments.out / "index.json").read_text()) if (arguments.out / "index.json").is_file() else {}
     for name in arguments.only:
         started = time.time()
-        summary, traces = (single_axis if name in ("lever", "conveyor") else multi_joint)(name, log=(lambda line: print(line, flush=True)) if arguments.verbose else (lambda _: None))
+        run = single_axis if name in ("lever", "conveyor") else multi_joint
+        summary, traces = run(name, log=(lambda line: print(line, flush=True)) if arguments.verbose else (lambda _: None), oracle=not arguments.no_oracle)
         folder = arguments.out / name
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "summary.json").write_text(json.dumps(config._clean(summary), indent=1, default=str) + "\n")

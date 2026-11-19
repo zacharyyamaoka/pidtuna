@@ -8,10 +8,10 @@ import mujoco
 import numpy as np
 import pytest
 
-from pidtuna import tune as tune_module
+from pidtuna.tune import cost, tune
 from pidtuna.plants.hand_truths import HOME_RAD, PRESETS, hand, hand_sim, hand_xml
 from pidtuna.plants.mujoco_arm import ArmSim
-from pidtuna.types import Controller, Feedforward, Gains, Goal, Tape
+from pidtuna.types import Controller, Feedforward, Gains, Objective, Tape
 
 HOLD_S = 2.0
 
@@ -85,9 +85,10 @@ def test_a_waypoint_tape_on_one_proximal_joint_tracks_while_the_rest_hold():
 def test_a_short_tune_on_one_joint_of_the_three_motor_hand_improves_its_cost():
     sim = hand_sim(3)
     servo = sim.arm.joint("f0_j0")
-    goal = Goal(repeats=1)
-    result = tune_module.tune(servo, sim.joint(servo.name, holds={}), goal)
-    assert tune_module.cost(result.after, result.before, goal) < tune_module.cost(result.before, result.before, goal)
+    goal = Objective(repeats=1)
+    result = tune(servo, sim.joint(servo.name, holds={}), goal, oracle=False)
+    name = servo.name
+    assert cost(result.after[name], result.before[name], goal) < cost(result.before[name], result.before[name], goal)
 
 
 def test_identifying_from_a_stiff_analytic_seed_softens_until_the_command_rate_can_see_the_joint():
@@ -96,10 +97,11 @@ def test_identifying_from_a_stiff_analytic_seed_softens_until_the_command_rate_c
 
     sim = hand_sim(3, gain_scale_range=(0.001, 1000.0))
     servo = sim.arm.joint("f0_j0")
-    seed = Controller(Gains(kp=26.6, kd=0.0813), label="analytic seed")  # the analytic point examples/robots.py computes for this joint
-    result = tune_module.tune(servo, sim.joint(servo.name, holds={}), Goal(repeats=1), seed=seed)
-    assert "analytic seed's gains" in result.model.source, result.model.source
-    assert 0.7 < result.model.inertia_kg_m2 / sim.model_inertia(servo.name) < 1.4, result.model
+    seed = Gains(kp=26.6, kd=0.0813)  # the analytic point examples/robots.py computes for this joint
+    result = tune(servo, sim.joint(servo.name, holds={}), Objective(repeats=1), seed=seed, oracle=False)
+    model = result.models[servo.name]
+    assert "analytic seed's gains" in model.source, model.source
+    assert 0.7 < model.inertia_kg_m2 / sim.model_inertia(servo.name) < 1.4, model
 
 
 def test_the_analytic_start_stays_unless_the_search_beats_it_by_the_min_improvement():
@@ -107,18 +109,20 @@ def test_the_analytic_start_stays_unless_the_search_beats_it_by_the_min_improvem
     5-12 % worse once every finger moved. The start is the incumbent: replaced only by a >= min_improvement held-out win."""
 
     from pidtuna import tapes as tape_math
-    from pidtuna.tune import cost, evaluate
+    from pidtuna.tune import evaluate
 
     sim = hand_sim(3, gain_scale_range=(0.001, 1000.0))
     servo = sim.arm.joint("f0_j0")
-    seed = Controller(Gains(kp=26.6, kd=0.0813), Feedforward(coulomb_nm=0.042, viscous_nm_s_rad=0.0035), label="analytic seed")
-    goal = Goal(repeats=1)
+    seed = Gains(kp=26.6, kd=0.0813)
+    feedforward = Feedforward(coulomb_nm=0.042, viscous_nm_s_rad=0.0035)  # the description's friction, held fixed in every run
+    goal = Objective(repeats=1)
     plant = sim.joint(servo.name, holds={})
-    result = tune_module.tune(servo, plant, goal, seed=seed)
-    held = [tape_math.within_torque(tape, servo, result.model) for tape in tape_math.evaluation(servo, seed=1)]
-    (before, _), (start, _), (after, _) = evaluate(plant, [servo.as_found, seed, result.tuned], held, goal.repeats)
+    result = tune(servo, plant, goal, seed=seed, feedforward=feedforward, oracle=False)
+    tuned = result.gains[servo.name]
+    held = [tape_math.within_torque(tape, servo, result.models[servo.name]) for tape in tape_math.evaluation(servo, seed=1)]
+    (before, _), (start, _), (after, _) = evaluate(plant, [Controller(gains, feedforward) for gains in (servo.gains, seed, tuned)], held, goal.repeats)
     assert cost(after, before, goal) <= cost(start, before, goal) * (1.0 + 1e-9)  # never below where it started
-    if result.tuned.label != "analytic start":
+    if tuned != seed:
         assert cost(after, before, goal) <= (1.0 - goal.min_improvement) * cost(start, before, goal), result.notes
 
 
@@ -139,8 +143,10 @@ def test_the_analytic_start_reads_the_description_not_the_hidden_truth():
     sims = [ArmSim(arm, hidden, mjcf_path=path) for hidden in (truths, heavier)]
     for servo in arm.joints:
         assert sims[0].model_inertia(servo.name) == pytest.approx(sims[1].model_inertia(servo.name), rel=1e-12)
-    seeds = [examples.arm_seeds(sim, arm, Goal(repeats=1))[0] for sim in sims]
+    starts = [examples.arm_seeds(sim, arm, Objective(repeats=1)) for sim in sims]
+    seeds = [start[0] for start in starts]
+    feedforwards = [examples.arm_feedforwards(sim, arm, start[2]) for sim, start in zip(sims, starts)]
     for name in seeds[0]:
-        assert seeds[0][name].gains.kp == pytest.approx(seeds[1][name].gains.kp, rel=1e-6)
-        assert seeds[0][name].gains.kd == pytest.approx(seeds[1][name].gains.kd, rel=1e-6)
-        assert seeds[0][name].feedforward == seeds[1][name].feedforward
+        assert seeds[0][name].kp == pytest.approx(seeds[1][name].kp, rel=1e-6)
+        assert seeds[0][name].kd == pytest.approx(seeds[1][name].kd, rel=1e-6)
+        assert feedforwards[0][name] == feedforwards[1][name]

@@ -1,9 +1,10 @@
-"""``tune_arm(arm_plant)``: every joint tuned as a box, tip to base, then the whole arm proven moving together.
+"""``tune_arm(arm_plant)``: every joint's kp and kd tuned as a box, tip to base, then the whole arm proven moving together.
 
-The split: inside each box the tuner learns feedback gains and friction compensation
-(the servo-level ``tune``); one level up, the robot model supplies gravity, link inertia and coupling as a feed-forward
-torque input (the ``ArmPlant`` adds it to every command). So a joint here tunes with the nominal model's feed-forward on -
-the configuration it will deploy in - and its box may add only what it owns: Coulomb and viscous friction.
+The split: the tuner owns only each box's feedback gains (the servo-level ``tune``); every feed-forward is an input held fixed. One level
+up, the robot model supplies gravity, link inertia and coupling as a feed-forward torque (the ``ArmPlant`` adds it to every command:
+``ArmSim(model_feedforward=...)`` switches it on or off); per joint, the caller may add a box's own ``Feedforward`` (Coulomb and viscous
+friction where the model feeds the rest; all four terms on a closed chain, where it cannot). So a joint here tunes in the configuration
+it will deploy in.
 
 WHY tip to base (the usual Ziegler-Nichols practice on an open-chain arm): a distal joint barely loads a proximal one, so tuning the wrist
 first means the shoulder is tuned while carrying wrists that already behave.
@@ -23,9 +24,10 @@ import numpy as np
 
 from . import gains as gainlib
 from . import tapes
+from .log import Observer, TuningLog
 from .score import DWELL_MIN_S, score
 from .tune import cost, describe, stop_ceiling_mrad, tune
-from .types import ArmPlant, ArmResult, Controller, Goal, PlantModel, Score, Tape, Trace
+from .types import AS_DESCRIBED, Arm, ArmPlant, Controller, Feedforward, Gains, Objective, PlantModel, Score, Tape, Trace, Tuning, held_feedforward
 
 BACK_OFF = 0.8
 BACK_OFF_ROUNDS = 5
@@ -146,35 +148,68 @@ def best_finishing(tried: Sequence[tuple[Mapping[str, Controller], Mapping[str, 
     return min(finishing, key=error_sum) if finishing else None
 
 
+def held_arm_feedforward(choice: Mapping[str, Feedforward | None] | None | object, arm: Arm) -> dict[str, Feedforward]:
+    """Each joint's feed-forward held fixed: ``AS_DESCRIBED`` -> every ``servo.feedforward``; None -> none on every joint; a mapping ->
+    its joints' entries (None: none), the joints it leaves out as described."""
+
+    if choice is AS_DESCRIBED or choice is None:
+        return {servo.name: held_feedforward(choice, servo) for servo in arm.joints}
+    if not isinstance(choice, Mapping):
+        raise TypeError(f"an arm's feed-forward is a mapping joint -> Feedforward | None, None or AS_DESCRIBED, got {type(choice).__name__}")
+    unknown = set(choice) - {servo.name for servo in arm.joints}
+    if unknown:
+        raise KeyError(f"no joint {sorted(unknown)} in {arm.name}")
+    return {servo.name: held_feedforward(choice.get(servo.name, AS_DESCRIBED), servo) for servo in arm.joints}
+
+
 def tune_arm(
     arm_plant: ArmPlant,
-    goal: Goal | None = None,
+    objective: Objective | None = None,
     *,
-    goals: Mapping[str, Goal] | None = None,
+    objectives: Mapping[str, Objective] | None = None,
+    feedforward: Mapping[str, Feedforward | None] | None | object = AS_DESCRIBED,
+    observer: Observer | None = None,
     log: Callable[[str], None] = lambda _: None,
     held_out_seed: int = 101,
-    seeds: Mapping[str, Controller] | None = None,
-) -> ArmResult:
-    """``seeds``: per joint, the analytic starting controller (``analytic.analytic_controller`` on the robot model) each box's
-    search starts from; the before/after stays against the as-found controllers."""
+    seeds: Mapping[str, Gains] | None = None,
+    oracle: bool = True,
+) -> Tuning:
+    """Every joint's kp and kd under feed-forwards held fixed, then the whole arm's coordinated check.
+
+    ``feedforward``: per joint (``held_arm_feedforward``) - what each box adds on top of the ArmPlant's own model feed-forward, the
+    same in every run. ``seeds``: per joint, PD starting gains (``analytic.analytic_controller`` on the robot model) each box's search
+    starts from; the before/after stays against the as-found gains. ``observer`` sees every event of every joint and of the arm check;
+    ``oracle``: fill ``Tuning.ideal`` per joint when the plant knows its truth (a sim).
+    """
 
     arm = arm_plant.arm
-    goal, goals = goal or Goal(), dict(goals or {})
-    controllers: dict[str, Controller] = {servo.name: servo.as_found for servo in arm.joints}
-    results = {}
+    objective, objectives = objective or Objective(), dict(objectives or {})
+    record = TuningLog(observer)
+    ff = held_arm_feedforward(feedforward, arm)
+    model_ff = getattr(arm_plant, "model_feedforward_active", None)
+    record.record("arm", arm.name, "start", f"{arm.name}: tune {len(arm.joints)} joints tip to base, then the arm together",
+                  data={"joints": [servo.name for servo in arm.joints], "axes": {servo.name: servo.axis for servo in arm.joints},
+                        "feedforward": {name: describe(value) for name, value in ff.items()}, "model_feedforward": model_ff})  # fmt: skip
+    baseline = {servo.name: Controller(servo.gains, ff[servo.name], label="as found") for servo in arm.joints}
+    controllers: dict[str, Controller] = dict(baseline)
+    results: dict[str, Tuning] = {}
     for servo in reversed(arm.joints):
-        log(f"== {arm.name}: joint {servo.name} (others hold home under their current controllers)")
-        result = tune(servo, arm_plant.joint(servo.name, holds=controllers), goals.get(servo.name, goal), log=log, seed=(seeds or {}).get(servo.name))
+        log(f"== {arm.name}: joint {servo.name} (others hold home under their current gains)")
+        result = tune(servo, arm_plant.joint(servo.name, holds=controllers), objectives.get(servo.name, objective), feedforward=ff[servo.name], log=log,
+                      seed=(seeds or {}).get(servo.name), record=record, oracle=False)  # fmt: skip
         results[servo.name] = result
-        controllers[servo.name] = result.tuned
+        # WHY the as-found controller itself when the gains came back unchanged: the check tells a changed joint from a kept one by
+        # comparing controllers, label and all
+        picked = result.gains[servo.name]
+        controllers[servo.name] = baseline[servo.name] if picked == servo.gains else Controller(picked, ff[servo.name], label="tuned")
+    models = {name: result.models[name] for name, result in results.items()}
+    verdicts = {name: dict(result.verdicts.get(name, {})) for name, result in results.items()}
 
     notes: list[str] = []
-    baseline = {servo.name: servo.as_found for servo in arm.joints}
     # WHY four tape sets (the five-bar): a gate passed at its 2 % threshold on one random pick-and-place
     # set saturated 2.2-3 % on fresh motion; measured over ten sets the joint saturated 3.7 % on average and > 2 % on nine of them, so one or two
     # sets pass it by luck. The check plays CHECK_TAPE_SETS sets (seeds held_out_seed, +2, ...) and scores them pooled.
-    tape_sets = [eased(arm_plant, coordinated_tapes(arm_plant, seed=held_out_seed + 2 * index), {name: result.model for name, result in results.items()})
-                 for index in range(CHECK_TAPE_SETS)]
+    tape_sets = [eased(arm_plant, coordinated_tapes(arm_plant, seed=held_out_seed + 2 * index), models) for index in range(CHECK_TAPE_SETS)]
 
     def run_all(combination: Mapping[str, Controller]) -> dict[str, list[Trace]]:
         out: dict[str, list[Trace]] = {}
@@ -186,7 +221,10 @@ def tune_arm(
     log(f"== {arm.name}: all joints together on held-out pick-and-place tapes")
     before_traces = run_all(baseline)
     before = _scores(before_traces)
-    joint_cost = lambda name, scores: cost(scores[name], before[name], goals.get(name, goal))
+    for name in before:
+        record.record("arm", name, "before", "as found, the whole arm moving", gains=baseline[name].gains, tapes=[tape_set[name] for tape_set in tape_sets],
+                      score=before[name], traces=before_traces[name])  # fmt: skip
+    joint_cost = lambda name, scores: cost(scores[name], before[name], objectives.get(name, objective))
     tried: list[tuple[dict[str, Controller], dict[str, Score], Mapping[str, Sequence[Trace]]]] = []
     company: dict[tuple[str, frozenset], float] = {}
 
@@ -216,25 +254,25 @@ def tune_arm(
     before_still = still_ringing(before_traces)
 
     def saturation_regresses(name: str, runs: Mapping[str, Sequence[Trace]]) -> bool:
-        return saturates_beyond(runs[name], before_traces[name], goals.get(name, goal).max_saturation)
+        return saturates_beyond(runs[name], before_traces[name], objectives.get(name, objective).max_saturation)
 
     def above_ceiling(name: str, controller: Controller) -> bool:
         """WHY: a back-off softens a joint 0.8x but must still re-apply the deploy ceiling its sweep measured - else an as-found
         kp 100 joint (wn 45) backed off to wn 36 over a ceiling of 20 would be delivered."""
 
-        wn_max = results[name].verdict.get("wn_max")
-        return wn_max is not None and controller.gains.natural_frequency(results[name].model.inertia_kg_m2) > wn_max * (1.0 + 1e-6)
+        wn_max = verdicts[name].get("wn_max")
+        return wn_max is not None and gainlib.bandwidth_of(controller.gains, models[name])[0] > wn_max * (1.0 + 1e-6)
 
     def worse_than_single_axis_allows(name: str, scores: Mapping[str, Score]) -> bool:
         """The single-axis gate's stop and tracking rules, against the as-found arm, and stop evidence at all. WHY: scored on
         combined cost alone, a changed joint was delivered with a stop of 1.5 mrad over a 1.0 mrad allocation because tracking
         improved 4x; and a run with no stops scores NaN, which passes every comparison."""
 
-        joint_goal, mine = goals.get(name, goal), scores[name]
+        joint_objective, mine = objectives.get(name, objective), scores[name]
         if not (mine.stops and math.isfinite(mine.stop_p90_mrad) and math.isfinite(mine.tracking_rms_mrad)):
             return True
-        return (mine.stop_p90_mrad > stop_ceiling_mrad(before[name], joint_goal) * (1 + 1e-9)
-                or mine.tracking_rms_mrad > joint_goal.tracking_slack * before[name].tracking_rms_mrad)
+        return (mine.stop_p90_mrad > stop_ceiling_mrad(before[name], joint_objective) * (1 + 1e-9)
+                or mine.tracking_rms_mrad > joint_objective.tracking_slack * before[name].tracking_rms_mrad)
 
     def changed(combination: Mapping[str, Controller]) -> set[str]:
         return {name for name in results if combination[name] != baseline[name]}
@@ -252,15 +290,15 @@ def tune_arm(
         return own_trip(runs[name])
 
     def offends(name: str, scores: Mapping[str, Score], combination: Mapping[str, Controller], runs: Mapping[str, Sequence[Trace]]) -> bool:
-        joint_goal = goals.get(name, goal)
+        joint_objective = objectives.get(name, objective)
         if any(not trace.complete for trace in runs[name]) and not tripped(name, runs):
             # a partner stopped the run: this joint's truncated scores say nothing; the culprit is blamed (and, if it kept its as-found
             # controller, ``blamed`` softens the changed partners that moved it)
             return False
-        cap, own = joint_goal.ringing_cap_mrad, combination[name] != baseline[name]
-        # with every target still, the joint's explicit ringing limit if the goal sets one, else the cap - never relaxed by how the as-found
+        cap, own = joint_objective.ringing_cap_mrad, combination[name] != baseline[name]
+        # with every target still, the joint's explicit ringing limit if the objective sets one, else the cap - never relaxed by how the as-found
         # arm rings (else an explicit 0.05 mrad would be silently raised and 0.5 mrad delivered)
-        still_limit = joint_goal.ringing_mrad if joint_goal.ringing_mrad is not None else cap
+        still_limit = joint_objective.ringing_mrad if joint_objective.ringing_mrad is not None else cap
         if own and above_ceiling(name, combination[name]):
             return True
         if changed(combination) and worse_than_single_axis_allows(name, scores):
@@ -276,7 +314,7 @@ def tune_arm(
         # holds while partners move: their motion pushes a holding joint, so this part is held against the as-found arm
         # WHY relative to the as-found run, not the joint's own threshold (measured on the UR5e sim): while one joint
         # holds, the others move, so its hold carries coupling from their motion; that is not the joint ringing
-        threshold = max(results[name].verdict["ringing_threshold_mrad"], 1.5 * before[name].ringing_mrad)
+        threshold = max(verdicts[name]["ringing_threshold_mrad"], 1.5 * before[name].ringing_mrad)
         ringing = scores[name].ringing_mrad
         if ringing > cap and own and solo_ringing(name, combination) > cap:
             # WHY measured, not inferred: past the cap, the joint is replayed with its partners holding still; if it
@@ -294,7 +332,7 @@ def tune_arm(
             rings = False
         # WHY saturation and chatter too: a pick alternating +-3 N.m - 100 % of rows at the cap, 4.2 N.m of chatter - would pass
         # the arm check on positional cost alone; the joint's own gates apply with the whole arm moving
-        chatters = scores[name].chatter_nm > results[name].verdict.get("chatter_limit_nm", math.inf)
+        chatters = scores[name].chatter_nm > verdicts[name].get("chatter_limit_nm", math.inf)
         return tripped(name, runs) or rings or saturation_regresses(name, runs) or chatters or joint_cost(name, scores) > joint_cost(name, before)
 
     for round_index in range(BACK_OFF_ROUNDS + 1):
@@ -305,18 +343,21 @@ def tune_arm(
         for name in sorted(after):
             log(f"  {name:<22} before stop p90 {before[name].stop_p90_mrad:7.3g} tracking {before[name].tracking_rms_mrad:7.3g}  ->  after "
                 f"{after[name].stop_p90_mrad:7.3g} / {after[name].tracking_rms_mrad:7.3g} mrad{'  BACK OFF' if name in offenders else ''}")
+            record.record("arm", name, "check", f"round {round_index}: {controllers[name].label}", gains=controllers[name].gains,
+                          tapes=[tape_set[name] for tape_set in tape_sets], score=after[name],
+                          gates={"offends": name in offenders}, data={"round": round_index, "cost": joint_cost(name, after)}, traces=after_traces[name])  # fmt: skip
         soften = blamed(offenders, controllers)
         if not offenders or not soften or round_index == BACK_OFF_ROUNDS:
             break
         for name in soften:
-            model, servo, previous = results[name].model, arm.joint(name), controllers[name]
+            model, servo, previous = models[name], arm.joint(name), controllers[name]
             wn, zeta = gainlib.bandwidth_of(controllers[name].gains, model)
-            wn_max = results[name].verdict.get("wn_max")
+            wn_max = verdicts[name].get("wn_max")
             target_wn = min(BACK_OFF * wn, wn_max) if wn_max is not None else BACK_OFF * wn  # never back off to above the deploy ceiling
             softer, _ = gainlib.guarded(model, servo, wn=target_wn, zeta=zeta)
             controllers[name] = replace(controllers[name], gains=softer, label=f"tuned, backed off x{BACK_OFF ** (round_index + 1):.2f} for the arm")
             still = still_ringing(after_traces)[name]
-            limit = goals.get(name, goal).ringing_mrad if goals.get(name, goal).ringing_mrad is not None else goals.get(name, goal).ringing_cap_mrad
+            limit = objectives.get(name, objective).ringing_mrad if objectives.get(name, objective).ringing_mrad is not None else objectives.get(name, objective).ringing_cap_mrad
             why = (f"moved {', '.join(other for other in offenders if other not in soften)} (as found) past its gates" if name not in offenders
                    else "was above its deploy ceiling" if above_ceiling(name, previous)
                    else "stopped or tracked worse than the single-axis gate allows" if worse_than_single_axis_allows(name, after)
@@ -324,9 +365,10 @@ def tune_arm(
                    else "rang with every target still" if still > limit
                    else "tripped its travel / speed guard" if tripped(name, after_traces)
                    else "saturated" if saturation_regresses(name, after_traces)
-                   else "chattered" if after[name].chatter_nm > results[name].verdict.get("chatter_limit_nm", math.inf)
-                   else "rang" if after[name].ringing_mrad > results[name].verdict["ringing_threshold_mrad"] else "tracked worse")
+                   else "chattered" if after[name].chatter_nm > verdicts[name].get("chatter_limit_nm", math.inf)
+                   else "rang" if after[name].ringing_mrad > verdicts[name]["ringing_threshold_mrad"] else "tracked worse")
             notes.append(f"{name}: coordinated motion {why}; backed off to wn {target_wn:.3g} rad/s (round {round_index + 1}).")
+            record.record("arm", name, "back off", notes[-1], gains=softer, data={"round": round_index + 1, "wn": target_wn, "why": why})
     if offenders:
         # WHY choose among whole combinations (the five-bar): reverting only the offending joint left it beside a tuned
         # partner it was never tuned against - worse than everything as found. Keep the best combination that left no joint worse
@@ -358,20 +400,40 @@ def tune_arm(
             controllers, after, after_traces = dict(baseline), before, before_traces
             notes.append(f"No combination tried left every joint at least as good as found with the whole arm moving ({', '.join(offenders)} offended): "
                          "the whole arm stays as found.")
+    # a tune outputs PD only: a joint left on as-found gains that integrate comes back with the integrator off, and its proof is that run
+    delivered = {name: gainlib.pd_of(controller.gains, arm.joint(name)) if controller.gains.integrates else controller.gains for name, controller in controllers.items()}
+    if any(delivered[name] != controllers[name].gains for name in delivered):
+        controllers = {name: replace(controller, gains=delivered[name]) for name, controller in controllers.items()}
+        after_traces = run_all(controllers)
+        after = _scores(after_traces)
+        notes.append("As-found gains that integrate come back with the integrator off (ilimit 0); the arm's after is that combination's own run.")
+    joint_notes: list[str] = []
     for name, result in results.items():
         # WHY every joint's proof is the arm's, changed or not: a joint verified alone
         # said meets_allocation at 0.16 mrad while the whole arm ran it at 0.27 - an arm tune's evidence is the whole arm moving
-        controller, model, joint_goal = controllers[name], result.model, goals.get(name, goal)
-        changed = controller != result.tuned
-        verdict = {**result.verdict, "feedforward": describe(controller.feedforward, model), "feedback_only": controller.feedforward.is_zero,
-                   "wn_tuned": controller.gains.natural_frequency(model.inertia_kg_m2),
-                   "zeta_tuned": controller.gains.damping_ratio(model.inertia_kg_m2, model.viscous_nm_s_rad),
-                   "meets_allocation": (after[name].stop_p90_mrad <= joint_goal.stop_allocation_mrad) if joint_goal.stop_allocation_mrad else None,
-                   "met_allocation_before": (before[name].stop_p90_mrad <= joint_goal.stop_allocation_mrad) if joint_goal.stop_allocation_mrad else None}
-        own = ("" if result.before is None or result.after is None else
-               f" (verified alone: stop p90 {result.before.stop_p90_mrad:.3g} -> {result.after.stop_p90_mrad:.3g} mrad)")
-        note = ("The arm check changed this joint's controller: " if changed else "") + f"before/after are the whole arm's held-out run{own}."
-        results[name] = replace(result, tuned=controller, before=before[name], after=after[name], verdict=verdict,
-                                traces={**result.traces, "before": list(before_traces[name]), "after": list(after_traces[name])},
-                                notes=[*result.notes, note])
-    return ArmResult(arm=arm, joints=results, before=before, after=after, notes=notes, traces={"before": before_traces, "after": after_traces})
+        gains, model, joint_objective = delivered[name], models[name], objectives.get(name, objective)
+        changed = gains != result.gains[name]
+        wn_tuned, zeta_tuned = gainlib.bandwidth_of(gains, model)
+        verdicts[name].update(wn_tuned=wn_tuned, zeta_tuned=zeta_tuned, kept_as_found=gains == gainlib.pd_of(arm.joint(name).gains, arm.joint(name)) or gains == arm.joint(name).gains,
+                              meets_allocation=(after[name].stop_p90_mrad <= joint_objective.stop_allocation_mrad) if joint_objective.stop_allocation_mrad else None,
+                              met_allocation_before=(before[name].stop_p90_mrad <= joint_objective.stop_allocation_mrad) if joint_objective.stop_allocation_mrad else None)  # fmt: skip
+        alone_before, alone_after = result.before.get(name), result.after.get(name)
+        own = "" if alone_before is None or alone_after is None else f" (verified alone: stop p90 {alone_before.stop_p90_mrad:.3g} -> {alone_after.stop_p90_mrad:.3g} mrad)"
+        joint_notes += [f"{name}: {note}" for note in result.notes]
+        joint_notes.append(f"{name}: " + ("the arm check changed this joint's gains; " if changed else "") + f"before/after are the whole arm's held-out run{own}.")
+        record.record("arm", name, "after", "delivered, the whole arm moving", gains=gains, tapes=[tape_set[name] for tape_set in tape_sets], score=after[name],
+                      data={"changed_by_arm": changed, "cost_before": joint_cost(name, before), "cost_after": joint_cost(name, after)}, traces=after_traces[name])  # fmt: skip
+    tuning = Tuning(gains=delivered, before=before, after=after, ideal=None, log=record, models=models, verdicts=verdicts, notes=joint_notes + notes)
+    if oracle:
+        from .oracle import fill_ideal, true_model
+
+        for servo in arm.joints:
+            name = servo.name
+            joint_plant = arm_plant.joint(name, holds=controllers)
+            if true_model(joint_plant) is None:
+                continue
+            held = [tapes.within_torque(tape, servo, models[name]) for tape in tapes.evaluation(servo, seed=1)]
+            fill_ideal(tuning, servo, joint_plant, objectives.get(name, objective), feedforward=ff[name], tapes=held, ringing_mrad=verdicts[name]["ringing_threshold_mrad"],
+                       chatter_nm=verdicts[name].get("chatter_limit_nm", math.inf), log=log)  # fmt: skip
+    record.record("arm", arm.name, "done", f"{arm.name}: " + ", ".join(f"{name} kp {gains.kp:.4g} kd {gains.kd:.4g}" for name, gains in delivered.items()))
+    return tuning

@@ -19,7 +19,8 @@ from pidtuna.plants.five_bar_truths import PASSIVE, five_bar, five_bar_sim
 from pidtuna.plants.gantry_truths import AXES, gantry, gantry_sim
 from pidtuna.plants.mujoco_arm import ArmSim, JointTruth
 from pidtuna.tune import cost, tune
-from pidtuna.types import Goal, Tape
+from pidtuna.log import TuningLog
+from pidtuna.types import Objective, Tape, Tuning
 
 ALL_TERMS = frozenset({"coulomb", "viscous", "inertia", "gravity"})
 
@@ -171,17 +172,30 @@ def test_five_bar_loop_stays_closed_while_j2_moves_and_c1_holds(five_bar_rig):
     assert np.max(np.abs(held.q - held.q_target)) < 0.15  # the crank holds (its soft factory gains give a little)
 
 
+def _pinned(servo, gains, model, verdict):
+    """A per-joint tune pinned to ``gains`` (only tune_arm's coordinated check is under test)."""
+
+    return Tuning(gains={servo.name: gains}, before={}, after={}, ideal=None, log=TuningLog(), models={servo.name: model}, verdicts={servo.name: verdict})
+
+
+def _after_runs(result):
+    """Each joint's coordinated runs of what was delivered, from the log (stage "arm", kind "after")."""
+
+    return {event.joint: result.log.traces_of(event) for event in result.log.find(stage="arm", kind="after")}
+
+
 # --- the tuner on both ----------------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("build, name", [(gantry_sim, "axis_x"), (five_bar_sim, "joint_j2")], ids=["gantry-x", "five-bar-j2"])
 def test_tune_improves_held_out_cost(build, name):
     sim = build()
-    goal = Goal(repeats=1)
+    goal = Objective(repeats=1)
     servo = sim.arm.joint(name)
-    result = tune(servo, sim.joint(name, holds={}), goal)
-    assert result.after.complete
-    assert cost(result.after, result.before, goal) < 0.5 * cost(result.before, result.before, goal), (result.before, result.after)
+    result = tune(servo, sim.joint(name, holds={}), goal, oracle=False)
+    before, after = result.before[name], result.after[name]
+    assert after.complete
+    assert cost(after, before, goal) < 0.5 * cost(before, before, goal), (before, after)
 
 
 def test_axes_constants_match_the_fixture():
@@ -197,7 +211,7 @@ def test_tune_arm_never_leaves_a_coupled_joint_worse_than_as_found(monkeypatch):
 
     from pidtuna import arm as armlib
     from pidtuna.arm import tune_arm
-    from pidtuna.types import Controller, Gains, PlantModel, TuneResult
+    from pidtuna.types import Gains, PlantModel
 
     sim = five_bar_sim(gain_scale_range=(0.001, 1000.0), seed=3)
     picks = {"joint_j2": (Gains(kp=3549.6, kd=25.12), PlantModel(inertia_kg_m2=0.107, viscous_nm_s_rad=0.19, coulomb_nm=0.63)),
@@ -205,18 +219,17 @@ def test_tune_arm_never_leaves_a_coupled_joint_worse_than_as_found(monkeypatch):
 
     def pinned(servo, plant, goal, **_):
         gains, model = picks[servo.name]
-        tuned = Controller(gains, servo.as_found.feedforward, label="tuned (pinned)")
-        return TuneResult(servo=servo, model=model, baseline=servo.as_found, tuned=tuned, before=None, after=None, sweep=[], candidates=[],
-                          verdict={"ringing_threshold_mrad": 0.05})
+        tuned = gains
+        return _pinned(servo, tuned, model, {"ringing_threshold_mrad": 0.05})
 
     monkeypatch.setattr(armlib, "tune", pinned)
-    goal = Goal(repeats=1)
-    result = tune_arm(sim, goal)
+    goal = Objective(repeats=1)
+    result = tune_arm(sim, goal, oracle=False)
     for name in picks:
         assert result.after[name].complete
         assert cost(result.after[name], result.before[name], goal) <= cost(result.before[name], result.before[name], goal), (name, result.notes)
     # the stiff j2 is the better joint here; it must survive the coordinated check, not be reverted
-    assert result.joints["joint_j2"].tuned.gains.kp > 10 * sim.arm.joint("joint_j2").gains.kp, result.notes
+    assert result.gains["joint_j2"].kp > 10 * sim.arm.joint("joint_j2").gains.kp, result.notes
 
 
 @pytest.mark.parametrize("kd", [0.3, 1.0], ids=["underdamped", "lightly-damped"])
@@ -226,7 +239,7 @@ def test_tune_arm_never_delivers_a_joint_that_rings(monkeypatch, kd):
 
     from pidtuna import arm as armlib
     from pidtuna.arm import tune_arm
-    from pidtuna.types import Controller, Gains, PlantModel, TuneResult
+    from pidtuna.types import Gains, PlantModel
 
     sim = five_bar_sim(gain_scale_range=(0.001, 1000.0), seed=3)
     picks = {"joint_j2": (Gains(kp=3549.6, kd=kd), PlantModel(inertia_kg_m2=0.107, viscous_nm_s_rad=0.19, coulomb_nm=0.63)),
@@ -234,18 +247,17 @@ def test_tune_arm_never_delivers_a_joint_that_rings(monkeypatch, kd):
 
     def pinned(servo, plant, goal, **_):
         gains, model = picks[servo.name]
-        return TuneResult(servo=servo, model=model, baseline=servo.as_found, tuned=Controller(gains, servo.as_found.feedforward, label="pinned"),
-                          before=None, after=None, sweep=[], candidates=[], verdict={"ringing_threshold_mrad": 0.05})
+        return _pinned(servo, gains, model, {"ringing_threshold_mrad": 0.05})
 
     monkeypatch.setattr(armlib, "tune", pinned)
-    goal = Goal(repeats=1)
-    result = tune_arm(sim, goal)
+    goal = Objective(repeats=1)
+    result = tune_arm(sim, goal, oracle=False)
     # past the cap or 1.5x what the as-found arm itself shows on the check's sets (partners pushing a holding joint ring it too)
     assert all(score.ringing_mrad <= max(goal.ringing_cap_mrad, 1.5 * result.before[name].ringing_mrad) for name, score in result.after.items()), (result.after, result.notes)
     assert result.after["joint_j2"].ringing_mrad <= goal.ringing_cap_mrad  # the joint that rang on its own is back under the cap
-    assert result.joints["joint_j2"].tuned.gains != picks["joint_j2"][0]  # backed off (or reverted), not delivered as pinned
+    assert result.gains["joint_j2"] != picks["joint_j2"][0]  # backed off (or reverted), not delivered as pinned
     # the delivered proof is the coordinated run of what was delivered
-    assert result.joints["joint_j2"].after == result.after["joint_j2"]
+    assert result.log.find(stage="arm", kind="after", joint="joint_j2")[0].score == result.after["joint_j2"]
 
 
 def test_tune_arm_holds_every_joints_gates_and_refreshes_a_changed_joints_verdict(monkeypatch):
@@ -254,7 +266,7 @@ def test_tune_arm_holds_every_joints_gates_and_refreshes_a_changed_joints_verdic
 
     from pidtuna import arm as armlib
     from pidtuna.arm import tune_arm
-    from pidtuna.types import Controller, Gains, PlantModel, TuneResult
+    from pidtuna.types import Gains, PlantModel
 
     sim = five_bar_sim(gain_scale_range=(0.001, 1000.0), seed=3)
     picks = {"joint_j2": (Gains(kp=9000.0, kd=60.0), PlantModel(inertia_kg_m2=0.107, viscous_nm_s_rad=0.19, coulomb_nm=0.63)),
@@ -262,18 +274,17 @@ def test_tune_arm_holds_every_joints_gates_and_refreshes_a_changed_joints_verdic
 
     def pinned(servo, plant, goal, **_):
         gains, model = picks[servo.name]
-        return TuneResult(servo=servo, model=model, baseline=servo.as_found, tuned=Controller(gains, servo.as_found.feedforward, label="pinned"),
-                          before=None, after=None, sweep=[], candidates=[], verdict={"ringing_threshold_mrad": 0.05, "chatter_limit_nm": 0.2, "wn_tuned": 290.0})
+        return _pinned(servo, gains, model, {"ringing_threshold_mrad": 0.05, "chatter_limit_nm": 0.2, "wn_tuned": 290.0})
 
     monkeypatch.setattr(armlib, "tune", pinned)
-    goal = Goal(repeats=1)
-    result = tune_arm(sim, goal)
+    goal = Objective(repeats=1)
+    result = tune_arm(sim, goal, oracle=False)
     for name, score in result.after.items():
         assert score.saturation <= max(goal.max_saturation, 1.1 * result.before[name].saturation), (name, score, result.notes)
         assert score.chatter_nm <= 0.2
-    joint = result.joints["joint_j2"]
-    assert joint.tuned.gains != picks["joint_j2"][0]
-    assert joint.verdict["wn_tuned"] == pytest.approx(joint.tuned.gains.natural_frequency(joint.model.inertia_kg_m2))
+    delivered = result.gains["joint_j2"]
+    assert delivered != picks["joint_j2"][0]
+    assert result.verdicts["joint_j2"]["wn_tuned"] == pytest.approx(delivered.natural_frequency(result.models["joint_j2"].inertia_kg_m2))
     assert any("saturated" in note for note in result.notes)
 
 
@@ -283,22 +294,21 @@ def test_the_arm_check_plays_tapes_each_joint_can_follow(monkeypatch):
 
     from pidtuna import arm as armlib
     from pidtuna.arm import coordinated_tapes, tune_arm
-    from pidtuna.types import Controller, Gains, PlantModel, TuneResult
+    from pidtuna.types import Gains, PlantModel
 
     sim = five_bar_sim(gain_scale_range=(0.001, 1000.0), seed=3)
     models = {"joint_j2": PlantModel(inertia_kg_m2=0.107, viscous_nm_s_rad=0.19, coulomb_nm=0.63),
               "joint_c1": PlantModel(inertia_kg_m2=0.187, viscous_nm_s_rad=0.19, coulomb_nm=0.52)}
 
     def pinned(servo, plant, goal, **_):
-        return TuneResult(servo=servo, model=models[servo.name], baseline=servo.as_found, tuned=servo.as_found, before=None, after=None, sweep=[],
-                          candidates=[], verdict={"ringing_threshold_mrad": 0.05})
+        return _pinned(servo, servo.gains, models[servo.name], {"ringing_threshold_mrad": 0.05})
 
     monkeypatch.setattr(armlib, "tune", pinned)
-    result = tune_arm(sim, Goal(repeats=1))
+    result = tune_arm(sim, Objective(repeats=1), oracle=False)
     first = coordinated_tapes(sim, seed=101)
-    for name, runs in result.traces["after"].items():
+    for name, runs in _after_runs(result).items():
         assert runs[0].tape == tapes.within_torque(first[name], sim.arm.joint(name), models[name])
-    assert len(result.traces["after"]["joint_j2"]) == armlib.CHECK_TAPE_SETS
+    assert len(_after_runs(result)["joint_j2"]) == armlib.CHECK_TAPE_SETS
 
 
 def test_a_heavier_hidden_payload_leaves_the_five_bars_analytic_start_where_it_was():
@@ -315,10 +325,10 @@ def test_a_heavier_hidden_payload_leaves_the_five_bars_analytic_start_where_it_w
     seeds = []
     for payload in (0.5, 2.0):
         sim = five_bar_sim(payload_kg=payload)
-        seeds.append(examples.arm_seeds(sim, sim.arm, Goal())[0])
+        seeds.append(examples.arm_seeds(sim, sim.arm, Objective())[0])
     for name in seeds[0]:
-        assert seeds[1][name].gains.kp == pytest.approx(seeds[0][name].gains.kp, rel=0.02), name
-        assert seeds[1][name].gains.kd == pytest.approx(seeds[0][name].gains.kd, rel=0.02), name
+        assert seeds[1][name].kp == pytest.approx(seeds[0][name].kp, rel=0.02), name
+        assert seeds[1][name].kd == pytest.approx(seeds[0][name].kd, rel=0.02), name
 
 
 class _NoMotion:
@@ -355,7 +365,7 @@ def test_the_analytic_start_is_computed_before_anything_moves():
     examples = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(examples)
     sim = five_bar_sim(payload_kg=0.5)
-    seeds = examples.arm_seeds(_NoMotion(sim), sim.arm, Goal())[0]
+    seeds = examples.arm_seeds(_NoMotion(sim), sim.arm, Objective())[0]
     assert set(seeds) == {servo.name for servo in sim.arm.joints}
 
     from pidtuna.analytic import analytic_controller
@@ -369,7 +379,7 @@ def test_the_analytic_start_is_computed_before_anything_moves():
     for gravity in (0.1, 2.0):  # the hidden load; the description keeps saying 0.1
         truth = Truth(inertia_kg_m2=0.02, viscous_nm_s_rad=0.0, coulomb_nm=0.0, gravity_sin_nm=gravity, encoder_counts_per_output_rev=0.0,
                       velocity_noise_rad_s=0.0, measurement_delay_s=0.0)  # fmt: skip
-        starts.append(analytic_controller(nominal, examples.configured_loop(truth, servo, nominal), Goal())[0].gains)
+        starts.append(analytic_controller(nominal, examples.configured_loop(truth, servo, nominal), Objective())[0])
     assert starts[0] == starts[1]
 
 

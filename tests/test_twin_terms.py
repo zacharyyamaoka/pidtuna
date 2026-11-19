@@ -156,20 +156,23 @@ def test_the_cogging_feedforward_is_keyed_to_the_previous_replys_angle_as_the_ru
     assert np.max(np.abs(trace.tau_ff_nm[1:] - (a * np.cos(50.0 * trace.q_target[1:]) + b * np.sin(50.0 * trace.q_target[1:])))) > 1e-3  # not the reference
 
 
-def test_ilimit_survives_the_guard_and_a_proposal_writes_it():
+def test_ilimit_survives_the_guard_and_a_gains_document_writes_it():
     from pidtuna import config
-    from pidtuna.gains import clip
-    from pidtuna.types import Score, TuneResult
+    from pidtuna.gains import clip, pd_of
+    from pidtuna.log import TuningLog
+    from pidtuna.types import Score, Tuning
 
     servo, _ = demo_joint("lever")
-    # ilimit survives the guard's clip, and a proposal with it writes servo.pid_position.ilimit
+    # ilimit survives the guard's clip
     assert clip(Gains(servo.gains.kp, servo.gains.kd, ki=2.0, ilimit=0.25), servo).ilimit == 0.25
+    # a board that integrates (ki 2, ilimit 0.25): the PD output is its ki with ilimit 0, and the document writes servo.pid_position.ilimit 0
+    board = servo.with_gains(Gains(servo.gains.kp, servo.gains.kd, ki=2.0, ilimit=0.25))
     blank = Score(stop_p50_mrad=1.0, stop_p90_mrad=1.0, stop_max_mrad=1.0, stops=1, tracking_rms_mrad=1.0, max_error_mrad=1.0, ringing_mrad=0.0,
                   chatter_nm=0.0, saturation=0.0, overshoot=0.0, complete=True)
-    result = TuneResult(servo=servo, model=PlantModel(0.004, 0.1, 0.5), baseline=servo.as_found, tuned=Controller(Gains(servo.gains.kp, servo.gains.kd, ki=2.0, ilimit=0.25)),
-                        before=blank, after=blank, sweep=[], candidates=[], verdict={})
-    proposal = config.proposal(result)
-    assert proposal["board_set"]["servo.pid_position.ilimit"] == 0.25 and proposal["schema"] == "pidtuna/proposal-1"
+    tuning = Tuning(gains={board.name: pd_of(board.gains, board)}, before={board.name: blank}, after={board.name: blank}, ideal=None, log=TuningLog(),
+                    models={board.name: PlantModel(0.004, 0.1, 0.5)})  # fmt: skip
+    document = config.gains_document(tuning, board)
+    assert document["joints"][board.name]["board_set"] == {"servo.pid_position.ilimit": 0.0} and document["schema"] == "pidtuna/gains-1"
 
 
 def test_a_reference_keyed_cogging_feedforward_plays_at_the_target():

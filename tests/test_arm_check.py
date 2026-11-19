@@ -11,7 +11,20 @@ import pytest
 from pidtuna import arm as armlib
 from pidtuna.arm import tune_arm
 from pidtuna.plants.servo_sim import ServoSim, Truth
-from pidtuna.types import Arm, Controller, Envelope, Gains, Goal, PlantModel, Servo, TuneResult
+from pidtuna.log import TuningLog
+from pidtuna.types import Arm, Controller, Envelope, Gains, Objective, PlantModel, Servo, Tuning
+
+
+def _pinned(servo, gains, model, verdict):
+    """A per-joint tune pinned to ``gains`` (only tune_arm's coordinated check is under test)."""
+
+    return Tuning(gains={servo.name: gains}, before={}, after={}, ideal=None, log=TuningLog(), models={servo.name: model}, verdicts={servo.name: verdict})
+
+
+def _after_runs(result):
+    """Each joint's coordinated runs of what was delivered, from the log (stage "arm", kind "after")."""
+
+    return {event.joint: result.log.traces_of(event) for event in result.log.find(stage="arm", kind="after")}
 
 
 class _UncoupledArm:
@@ -45,16 +58,14 @@ def test_tune_arm_never_delivers_a_joint_that_rings_on_its_own_even_when_its_fac
     proposal = Gains(kp=10.0, kd=0.3)  # zeta ~0.2: rings past 2 mrad on its own, less than 1.5x the factory arm's 4-6 mrad
 
     def pinned(servo, joint_plant, goal, **_):
-        return TuneResult(servo=servo, model=PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), baseline=servo.as_found,
-                          tuned=Controller(proposal, label="pinned"), before=None, after=None, sweep=[], candidates=[],
-                          verdict={"ringing_threshold_mrad": 0.05})  # fmt: skip
+        return _pinned(servo, proposal, PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), {"ringing_threshold_mrad": 0.05})  # fmt: skip
 
     monkeypatch.setattr(armlib, "tune", pinned)
-    goal = Goal(repeats=1)
-    result = tune_arm(plant, goal)
-    for name, joint in result.joints.items():
-        assert joint.tuned.gains == arm.joint(name).gains or result.after[name].ringing_mrad <= goal.ringing_cap_mrad, (name, result.after[name], result.notes)
-        assert joint.tuned.gains != proposal  # the ringing proposal itself is never what comes back
+    goal = Objective(repeats=1)
+    result = tune_arm(plant, goal, oracle=False)
+    for name, delivered in result.gains.items():
+        assert delivered == arm.joint(name).gains or result.after[name].ringing_mrad <= goal.ringing_cap_mrad, (name, result.after[name], result.notes)
+        assert delivered != proposal  # the ringing proposal itself is never what comes back
 
 
 class _InertiaCoupledArm:
@@ -108,22 +119,20 @@ def test_tune_arm_never_delivers_an_arm_that_rings_with_every_target_still(monke
     proposal = Gains(kp=3.0, kd=0.6)
 
     def pinned(servo, joint_plant, goal, **_):
-        return TuneResult(servo=servo, model=PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), baseline=servo.as_found,
-                          tuned=Controller(proposal, label="pinned"), before=None, after=None, sweep=[], candidates=[],
-                          verdict={"ringing_threshold_mrad": 0.05})  # fmt: skip
+        return _pinned(servo, proposal, PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), {"ringing_threshold_mrad": 0.05})  # fmt: skip
 
     monkeypatch.setattr(armlib, "tune", pinned)
-    goal = Goal(repeats=1)
-    result = tune_arm(plant, goal)
-    still = armlib.still_ringing(result.traces["after"])
-    for name, joint in result.joints.items():
-        assert joint.tuned.gains != proposal, result.notes
-        if joint.tuned.gains != arm.joint(name).gains:  # whatever was delivered beyond as found must not ring with every target still
+    goal = Objective(repeats=1)
+    result = tune_arm(plant, goal, oracle=False)
+    still = armlib.still_ringing(_after_runs(result))
+    for name, delivered in result.gains.items():
+        assert delivered != proposal, result.notes
+        if delivered != arm.joint(name).gains:  # whatever was delivered beyond as found must not ring with every target still
             assert still[name] is not None and still[name] <= goal.ringing_cap_mrad, (name, still, result.notes)
 
 
 def test_an_explicit_ringing_limit_is_not_relaxed_by_how_the_as_found_arm_rings(monkeypatch):
-    """Goal(ringing_mrad=0.05) on two uncoupled axes: proposals ringing ~0.5 mrad must not go through on a limit raised by the factory
+    """Objective(ringing_mrad=0.05) on two uncoupled axes: proposals ringing ~0.5 mrad must not go through on a limit raised by the factory
     arm's own ringing. With every target still the explicit limit holds."""
 
     arm = Arm(name="two uncoupled axes", joints=(_axis("a"), _axis("b")))
@@ -133,19 +142,17 @@ def test_an_explicit_ringing_limit_is_not_relaxed_by_how_the_as_found_arm_rings(
     proposal = Gains(kp=10.0, kd=0.8)
 
     def pinned(servo, joint_plant, goal, **_):
-        return TuneResult(servo=servo, model=PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), baseline=servo.as_found,
-                          tuned=Controller(proposal, label="pinned"), before=None, after=None, sweep=[], candidates=[],
-                          verdict={"ringing_threshold_mrad": 0.05})  # fmt: skip
+        return _pinned(servo, proposal, PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), {"ringing_threshold_mrad": 0.05})  # fmt: skip
 
     monkeypatch.setattr(armlib, "tune", pinned)
-    goal = Goal(repeats=1, ringing_mrad=0.05)
-    result = tune_arm(plant, goal)
-    still = armlib.still_ringing(result.traces["after"])
+    goal = Objective(repeats=1, ringing_mrad=0.05)
+    result = tune_arm(plant, goal, oracle=False)
+    still = armlib.still_ringing(_after_runs(result))
     # WHY not None: this fixture logs each axis only through its own tape; a gate that skipped every set would read None and this
     # test would pass with 0.47 / 0.58 mrad delivered
     assert all(value is not None for value in still.values()), still
-    for name, joint in result.joints.items():
-        if joint.tuned.gains != arm.joint(name).gains:
+    for name, delivered in result.gains.items():
+        if delivered != arm.joint(name).gains:
             assert still[name] <= 0.05, (name, still, result.notes)
 
 
@@ -190,18 +197,16 @@ def test_unequal_log_lengths_do_not_bypass_the_all_still_gate(monkeypatch):
     proposal = Gains(kp=3.0, kd=0.6)
 
     def pinned(servo, joint_plant, goal, **_):
-        return TuneResult(servo=servo, model=PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), baseline=servo.as_found,
-                          tuned=Controller(proposal, label="pinned"), before=None, after=None, sweep=[], candidates=[],
-                          verdict={"ringing_threshold_mrad": 0.05})  # fmt: skip
+        return _pinned(servo, proposal, PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), {"ringing_threshold_mrad": 0.05})  # fmt: skip
 
     monkeypatch.setattr(armlib, "tune", pinned)
-    goal = Goal(repeats=1)
-    result = tune_arm(plant, goal)
-    still = armlib.still_ringing(result.traces["after"])
+    goal = Objective(repeats=1)
+    result = tune_arm(plant, goal, oracle=False)
+    still = armlib.still_ringing(_after_runs(result))
     assert all(value is not None for value in still.values()), still
-    for name, joint in result.joints.items():
-        assert joint.tuned.gains != proposal, result.notes
-        if joint.tuned.gains != arm.joint(name).gains:
+    for name, delivered in result.gains.items():
+        assert delivered != proposal, result.notes
+        if delivered != arm.joint(name).gains:
             assert still[name] <= goal.ringing_cap_mrad, (name, still, result.notes)
 
 
@@ -253,13 +258,11 @@ def test_a_joint_never_seen_with_every_target_still_is_not_delivered(monkeypatch
     proposal = Gains(kp=10.0, kd=1.4)  # critically damped: only the missing all-still evidence can refuse it
 
     def pinned(servo, joint_plant, goal, **_):
-        return TuneResult(servo=servo, model=PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), baseline=servo.as_found,
-                          tuned=Controller(proposal, label="pinned"), before=None, after=None, sweep=[], candidates=[],
-                          verdict={"ringing_threshold_mrad": 2.0})  # fmt: skip
+        return _pinned(servo, proposal, PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), {"ringing_threshold_mrad": 2.0})  # fmt: skip
 
     monkeypatch.setattr(armlib, "tune", pinned)
-    result = tune_arm(plant, Goal(repeats=1))
-    assert all(joint.tuned.gains == arm.joint(name).gains for name, joint in result.joints.items()), result.notes
+    result = tune_arm(plant, Objective(repeats=1), oracle=False)
+    assert all(delivered == arm.joint(name).gains for name, delivered in result.gains.items()), result.notes
     assert any("never seen with every target still" in note for note in result.notes), result.notes
 
 
@@ -301,15 +304,13 @@ def test_nan_telemetry_is_not_a_pass(monkeypatch):
     plant = _NaNProposalArm(arm, {"a": truth, "b": truth}, proposal)
 
     def pinned(servo, joint_plant, goal, **_):
-        return TuneResult(servo=servo, model=PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), baseline=servo.as_found,
-                          tuned=Controller(proposal, label="pinned"), before=None, after=None, sweep=[], candidates=[],
-                          verdict={"ringing_threshold_mrad": 2.0})  # fmt: skip
+        return _pinned(servo, proposal, PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), {"ringing_threshold_mrad": 2.0})  # fmt: skip
 
     monkeypatch.setattr(armlib, "tune", pinned)
-    result = tune_arm(plant, Goal(repeats=1))
-    for name, joint in result.joints.items():
-        assert joint.tuned.gains != proposal, result.notes  # the controller whose telemetry proved nothing is never delivered
-        assert all(np.all(np.isfinite(trace.q)) for trace in result.traces["after"][name])  # what was delivered was seen
+    result = tune_arm(plant, Objective(repeats=1), oracle=False)
+    for name, delivered in result.gains.items():
+        assert delivered != proposal, result.notes  # the controller whose telemetry proved nothing is never delivered
+        assert all(np.all(np.isfinite(trace.q)) for trace in _after_runs(result)[name])  # what was delivered was seen
     nan_run = _held(np.arange(100) / 100.0, np.full(100, np.nan))
     assert not score(nan_run).complete
 
@@ -330,14 +331,12 @@ def test_the_arm_never_delivers_a_joint_above_its_deploy_ceiling(monkeypatch):
     proposal = Gains(kp=100.0, kd=4.0)  # wn 45, zeta 0.9: well damped, quiet - only the ceiling can refuse it
 
     def pinned(servo, joint_plant, goal, **_):
-        return TuneResult(servo=servo, model=PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), baseline=servo.as_found,
-                          tuned=Controller(proposal, label="pinned"), before=None, after=None, sweep=[], candidates=[],
-                          verdict={"ringing_threshold_mrad": 2.0, "wn_max": 20.0})  # fmt: skip
+        return _pinned(servo, proposal, PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), {"ringing_threshold_mrad": 2.0, "wn_max": 20.0})  # fmt: skip
 
     monkeypatch.setattr(armlib, "tune", pinned)
-    result = tune_arm(plant, Goal(repeats=1))
-    for name, joint in result.joints.items():
-        assert joint.tuned.gains.natural_frequency(0.05) <= 20.0 * (1 + 1e-6) or joint.tuned.gains == arm.joint(name).gains, (name, result.notes)
+    result = tune_arm(plant, Objective(repeats=1), oracle=False)
+    for name, delivered in result.gains.items():
+        assert delivered.natural_frequency(0.05) <= 20.0 * (1 + 1e-6) or delivered == arm.joint(name).gains, (name, result.notes)
     # the note names the bandwidth it backed off to, not 0.8x the old one ("wn 35.8" for a joint delivered at 20)
     assert any("backed off to wn 20 rad/s" in note for note in result.notes), result.notes
 
@@ -353,9 +352,7 @@ def test_the_arm_holds_a_changed_joint_to_the_single_axis_stop_and_tracking_rule
     proposal = Gains(kp=10.0, kd=1.4)
 
     def pinned(servo, joint_plant, goal, **_):
-        return TuneResult(servo=servo, model=PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), baseline=servo.as_found,
-                          tuned=Controller(proposal, label="pinned"), before=None, after=None, sweep=[], candidates=[],
-                          verdict={"ringing_threshold_mrad": 2.0})  # fmt: skip
+        return _pinned(servo, proposal, PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), {"ringing_threshold_mrad": 2.0})  # fmt: skip
 
     real_scores = armlib._scores
 
@@ -368,8 +365,8 @@ def test_the_arm_holds_a_changed_joint_to_the_single_axis_stop_and_tracking_rule
 
     monkeypatch.setattr(armlib, "tune", pinned)
     monkeypatch.setattr(armlib, "_scores", scored)
-    result = tune_arm(plant, Goal(repeats=1, stop_allocation_mrad=1.0))
-    assert all(joint.tuned.gains != proposal for joint in result.joints.values()), result.notes
+    result = tune_arm(plant, Objective(repeats=1, stop_allocation_mrad=1.0), oracle=False)
+    assert all(delivered != proposal for delivered in result.gains.values()), result.notes
 
 
 def test_a_partners_change_may_not_push_an_unchanged_joint_past_its_gates(monkeypatch):
@@ -384,9 +381,8 @@ def test_a_partners_change_may_not_push_an_unchanged_joint_past_its_gates(monkey
     proposal = Gains(kp=10.0, kd=1.4)
 
     def pinned(servo, joint_plant, goal, **_):
-        tuned = Controller(proposal, label="pinned") if servo.name == "a" else servo.as_found
-        return TuneResult(servo=servo, model=PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), baseline=servo.as_found,
-                          tuned=tuned, before=None, after=None, sweep=[], candidates=[], verdict={"ringing_threshold_mrad": 2.0})  # fmt: skip
+        tuned = proposal if servo.name == "a" else servo.gains
+        return _pinned(servo, tuned, PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), {"ringing_threshold_mrad": 2.0})  # fmt: skip
 
     real_scores = armlib._scores
 
@@ -398,8 +394,8 @@ def test_a_partners_change_may_not_push_an_unchanged_joint_past_its_gates(monkey
 
     monkeypatch.setattr(armlib, "tune", pinned)
     monkeypatch.setattr(armlib, "_scores", scored)
-    result = tune_arm(plant, Goal(repeats=1, stop_allocation_mrad=1.0))
-    assert result.joints["a"].tuned.gains != proposal, result.notes
+    result = tune_arm(plant, Objective(repeats=1, stop_allocation_mrad=1.0), oracle=False)
+    assert result.gains["a"] != proposal, result.notes
     assert result.after["b"].stop_p90_mrad <= 1.0, (result.after["b"], result.notes)
 
 
@@ -416,9 +412,7 @@ def test_a_run_with_no_stops_proves_nothing(monkeypatch):
     proposal = Gains(kp=10.0, kd=1.4)
 
     def pinned(servo, joint_plant, goal, **_):
-        return TuneResult(servo=servo, model=PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), baseline=servo.as_found,
-                          tuned=Controller(proposal, label="pinned"), before=None, after=None, sweep=[], candidates=[],
-                          verdict={"ringing_threshold_mrad": 2.0})  # fmt: skip
+        return _pinned(servo, proposal, PlantModel(inertia_kg_m2=0.05, viscous_nm_s_rad=0.0, coulomb_nm=0.0), {"ringing_threshold_mrad": 2.0})  # fmt: skip
 
     real_scores = armlib._scores
 
@@ -431,10 +425,10 @@ def test_a_run_with_no_stops_proves_nothing(monkeypatch):
 
     monkeypatch.setattr(armlib, "tune", pinned)
     monkeypatch.setattr(armlib, "_scores", scored)
-    result = tune_arm(plant, Goal(repeats=1))
-    assert all(joint.tuned.gains != proposal for joint in result.joints.values()), result.notes
+    result = tune_arm(plant, Objective(repeats=1), oracle=False)
+    assert all(delivered != proposal for delivered in result.gains.values()), result.notes
     blind = replace(result.before["a"], stops=0, stop_p90_mrad=math.nan)
-    assert "no stop evidence" in rejections(blind, result.before["a"], Goal(), ringing_mrad=2.0, chatter_nm=1.0)
+    assert "no stop evidence" in rejections(blind, result.before["a"], Objective(), ringing_mrad=2.0, chatter_nm=1.0)
 
 
 def test_best_finishing_never_delivers_a_combination_that_tripped():
