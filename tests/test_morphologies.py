@@ -1,0 +1,84 @@
+"""The oracle cases: every morphology builds from a seeded WRONG description, the guard keeps the closed-form ideal reachable, and the
+description - not the hidden truth - is what the analytic start and the feed-forward come from."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from pidtuna import gains as gainlib
+from pidtuna.oracle import closed_form_ideal, true_model
+from pidtuna.plants.morphologies import FRICTION_ERROR, INERTIA_ERROR, MORPHOLOGIES, SINGLE, case, errors
+
+ARMS = tuple(name for name in MORPHOLOGIES if name not in SINGLE)
+
+
+def _joints(morphology):
+    if morphology.arm_plant is None:
+        return [(morphology.servo, morphology.plant)]
+    return [(servo, morphology.arm_plant.joint(servo.name, holds={})) for servo in morphology.arm_plant.arm.joints]
+
+
+@pytest.mark.parametrize("name", MORPHOLOGIES)
+def test_every_morphology_is_described_wrongly_and_its_ideal_is_reachable(name):
+    for description_seed in (0, 1):
+        morphology = case(name, description_seed=description_seed)
+        joints = _joints(morphology)
+        assert morphology.dof == len(joints) and set(morphology.inertia_ratio) == {servo.name for servo, _ in joints}
+        assert morphology.exact_closed_form == (morphology.dof == 1)
+        assert max(max(ratio, 1 / ratio) for ratio in morphology.inertia_ratio.values()) >= INERTIA_ERROR[0] - 1e-9
+        for servo, plant in joints:
+            described, truth = morphology.described[servo.name], true_model(plant)
+            # the ratio is what the description says over what the plant is, and it is the drawn factor
+            assert morphology.inertia_ratio[servo.name] == pytest.approx(described.inertia_kg_m2 / truth.inertia_kg_m2, rel=1e-6)
+            assert morphology.inertia_ratio[servo.name] == pytest.approx(errors(name, servo.name, description_seed)["inertia"], rel=1e-6)
+            assert INERTIA_ERROR[0] - 1e-9 <= max(morphology.inertia_ratio[servo.name], 1 / morphology.inertia_ratio[servo.name]) <= INERTIA_ERROR[1] + 1e-9
+            ideal, _ = closed_form_ideal(plant, servo, morphology.objective)
+            assert gainlib.within(ideal, servo), (name, servo.name)  # the ideal is reachable
+            assert gainlib.within(servo.gains, servo)  # and the factory gains still play
+            seed = morphology.seed if morphology.arm_plant is None else morphology.seed[servo.name]
+            assert seed.kp > 0 and math.isfinite(seed.kd)
+
+
+def test_a_description_seed_is_a_description():
+    """The same seed is the same description; another seed is another one. Friction is off x0-2, inertia x0.5-0.8 or x1.25-2."""
+
+    first, again, other = (case("lever", description_seed=seed) for seed in (0, 0, 1))
+    assert first.seed == again.seed and first.inertia_ratio == again.inertia_ratio
+    assert first.seed != other.seed
+    for seed in range(40):
+        factors = errors("rr_arm", "elbow", seed)
+        assert FRICTION_ERROR[0] <= factors["friction"] <= FRICTION_ERROR[1]
+        assert INERTIA_ERROR[0] <= max(factors["inertia"], 1 / factors["inertia"]) <= INERTIA_ERROR[1]
+
+
+def test_the_start_and_the_feed_forward_come_from_the_description_not_the_truth():
+    """The lever's analytic start and nominal feed-forward follow the description's inertia and friction: halving the truth's friction
+    (with the description held) changes neither."""
+
+    from dataclasses import replace
+
+    from pidtuna.analytic import analytic_controller
+    from pidtuna.plants import morphologies
+
+    lever = case("lever", description_seed=0)
+    described = lever.described["lever"]
+    assert lever.feedforward.inertia_kg_m2 == pytest.approx(described.inertia_kg_m2)
+    assert lever.feedforward.coulomb_nm == pytest.approx(described.coulomb_nm)
+    _, truth, structural, _, _ = morphologies._single_truth("lever")
+    softer = replace(truth, coulomb_nm=0.5 * truth.coulomb_nm)
+    loop = morphologies.configured_loop(softer, lever.servo, described, structural_hz=structural)
+    assert analytic_controller(described, loop, lever.objective)[0] == lever.seed
+
+
+@pytest.mark.parametrize("name", ARMS)
+def test_an_arm_box_adds_only_what_the_robot_model_does_not_feed(name):
+    morphology = case(name, description_seed=0)
+    for servo in morphology.arm_plant.arm.joints:
+        feedforward = morphology.feedforward[servo.name]
+        terms = morphology.arm_plant.joint(servo.name, holds={}).feedforward_terms
+        if "inertia" not in terms:  # the nominal model feeds inertia and gravity one level up
+            assert feedforward.inertia_kg_m2 == 0 and feedforward.gravity_sin_nm == 0 and feedforward.gravity_cos_nm == 0
+        else:  # a closed chain: the box carries all four, from the description
+            assert feedforward.inertia_kg_m2 == pytest.approx(morphology.described[servo.name].inertia_kg_m2)
