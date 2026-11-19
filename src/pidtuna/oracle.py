@@ -44,14 +44,15 @@ def _quiet(_: str) -> None:
 
 def true_model(plant: Plant) -> PlantModel | None:
     """The plant's hidden truth as a joint model, or None when it does not expose one. On a ServoSim the spring-like term is the
-    truth's gravity linearised at the servo's origin (a lever's restoring stiffness); an arm joint's is left at 0."""
+    truth's own spring plus its gravity linearised at the servo's origin (a lever's restoring stiffness); an arm joint's is left at 0."""
 
     truth = getattr(plant, "truth", None)
     if truth is not None and hasattr(truth, "inertia_kg_m2") and hasattr(truth, "torque_bandwidth_hz"):
         servo = plant.servo
         model = PlantModel(inertia_kg_m2=truth.inertia_kg_m2, viscous_nm_s_rad=truth.viscous_nm_s_rad, coulomb_nm=truth.coulomb_nm,
                            gravity_sin_nm=truth.gravity_sin_nm, gravity_cos_nm=truth.gravity_cos_nm, linear=truth.linear, source="TRUE model (oracle)")  # fmt: skip
-        return replace(model, stiffness_nm_rad=model.gravity_stiffness_at(servo.envelope.origin_rad or 0.0))
+        spring = getattr(truth, "spring_nm_rad", 0.0)
+        return replace(model, stiffness_nm_rad=model.gravity_stiffness_at(servo.envelope.origin_rad or 0.0) + spring)
     sim, name = getattr(plant, "sim", None), getattr(plant, "name", None)
     if sim is not None and name is not None and callable(getattr(sim, "true_joint_model", None)):
         return sim.true_joint_model(name)
@@ -78,6 +79,8 @@ def true_loop(plant: Plant, servo: Servo) -> LoopModel | None:
     origin = servo.envelope.origin_rad or 0.0
     gravity_load = model.gravity_cos_nm if model.linear else model.gravity_sin_nm * math.sin(origin) + model.gravity_cos_nm * math.cos(origin)
     truth = getattr(plant, "truth", None)
+    if truth is not None and getattr(truth, "spring_nm_rad", 0.0) and getattr(truth, "spring_rest_rad", None) is not None:
+        gravity_load += truth.spring_nm_rad * (origin - truth.spring_rest_rad)  # a spring off its rest loads the joint at the origin too
     if truth is not None and hasattr(truth, "torque_bandwidth_hz"):
         loop = loop_of_truth(truth, cap, travel=servo.envelope.travel_rad, structural_hz=_two_mass_hz(truth))
         return replace(loop, gravity_load_nm=gravity_load)

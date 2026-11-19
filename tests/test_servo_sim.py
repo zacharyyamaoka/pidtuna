@@ -213,3 +213,22 @@ def test_an_ilimit_above_the_cap_holds_the_integral_there_as_moteus_does():
         q = 1.0 if tick * dt < 2.0 else -1.0
         torque, control_q, integral = controller_tick(q, 0.0, control_q, control_qd, integral, 0.0, 0.0, ki, 0.0, cap, dt, ilimit)
     assert torque == pytest.approx(-1.0, abs=1e-6)
+
+
+def test_a_mass_on_a_spring_holds_where_the_spring_and_kp_share_the_load():
+    """A linear axis on a spring (rest at the origin): a constant pushing force F holds it at F / (k + kp), and the free response rings
+    at sqrt((k + kp) / m) - the classic mass on a spring the closed form kp = m wn^2 - k is exact for."""
+
+    mass, spring, kp, force = 2.0, 800.0, 200.0, 5.0
+    truth = _frictionless_truth(inertia_kg_m2=mass, spring_nm_rad=spring, linear=True)
+    envelope = Envelope(travel_rad=0.05, max_speed_rad_s=0.5, max_torque_nm=50.0, origin_rad=0.0)
+    servo = Servo("spring", Gains(kp, 40.0), envelope, 50.0, axis="linear")
+    trace = simulate(servo, truth, Tape("hold", "hold", duration_s=3.0), Controller(servo.gains, Feedforward(gravity_cos_nm=force, linear=True)))
+    assert trace.complete
+    assert trace.q[-1] == pytest.approx(force / (spring + kp), rel=0.01)
+    # undamped (kd 0): the push from rest swings to twice the equilibrium and back at the spring + kp natural frequency
+    undamped = Servo("spring", Gains(kp, 0.0), envelope, 50.0, axis="linear")
+    free = simulate(undamped, truth, Tape("hold", "hold", duration_s=1.0), Controller(undamped.gains, Feedforward(gravity_cos_nm=force, linear=True)))
+    crossings = np.nonzero(np.diff(np.sign(free.q - force / (spring + kp))))[0]
+    period = 2.0 * float(np.median(np.diff(free.t[crossings])))
+    assert period == pytest.approx(2 * math.pi / math.sqrt((spring + kp) / mass), rel=0.05)

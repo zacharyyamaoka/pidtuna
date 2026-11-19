@@ -79,3 +79,17 @@ class _Hidden:
 
     def run(self, tape, controller):
         return self._plant.run(tape, controller)
+
+
+def test_the_true_model_carries_a_real_spring_too():
+    """A mass on a spring: the truth's spring adds to the closed form's k (kp = J wn^2 - k), beside any gravity stiffness."""
+
+    from dataclasses import replace
+
+    plant, servo = _lever_plant()
+    sprung = ServoSim(servo, replace(plant.truth, spring_nm_rad=2.5))
+    gravity = plant.truth.gravity_sin_nm * math.cos(servo.envelope.origin_rad)
+    assert true_model(sprung).stiffness_nm_rad == pytest.approx(2.5 + gravity)
+    # a spring whose rest is off the origin loads the joint there: the loop's gravity load carries it
+    offset = ServoSim(servo, replace(plant.truth, spring_nm_rad=2.5, spring_rest_rad=servo.envelope.origin_rad - 0.1))
+    assert true_loop(offset, servo).gravity_load_nm == pytest.approx(true_loop(plant, servo).gravity_load_nm + 2.5 * 0.1)

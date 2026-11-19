@@ -81,6 +81,11 @@ class Truth:
     ripple_cos_nm: float = 0.0
     ripple_sin_nm: float = 0.0
     ripple_rotor_offset_rev: float = 0.0
+    # A spring between the joint (the link side of a gearbox) and its frame: torque -spring_nm_rad (q - rest), rest the servo's origin
+    # unless spring_rest_rad says otherwise (N.m/rad; a linear axis N/m). 0 = none. WHY: a mass on a spring is the classic case where
+    # the closed form kp = J wn^2 - k is exact, so the oracle's closed-form ideal can be checked against a real spring
+    spring_nm_rad: float = 0.0
+    spring_rest_rad: float | None = None
 
 
 
@@ -226,6 +231,8 @@ def simulate(servo: Servo, truth: Truth, tape: Tape, controller: Controller, see
         pll_kp, pll_ki = pll_gains(truth.encoder_pll_hz)
     command_delay_ticks = int(round(truth.command_delay_s * loop_hz))
     g_sin, g_cos = truth.gravity_sin_nm, truth.gravity_cos_nm
+    spring_k = truth.spring_nm_rad
+    spring_rest = q0 if truth.spring_rest_rad is None else truth.spring_rest_rad
     # a linear axis's gravity is constant: sin -> 0, cos -> 1 whatever q is (same basis as types.gravity_basis)
     sin, cos = ((lambda _q: 0.0), (lambda _q: 1.0)) if truth.linear else (math.sin, math.cos)
     lag_alpha = 1.0 - math.exp(-TAU * truth.torque_bandwidth_hz * dt)
@@ -248,7 +255,7 @@ def simulate(servo: Servo, truth: Truth, tape: Tape, controller: Controller, see
     if two_mass:
         inertia = inertia - link_inertia  # the motor side keeps the rest
         # start in equilibrium: the spring already carries the link's gravity
-        sag = (g_sin * sin(q0) + g_cos * cos(q0)) / stiffness
+        sag = (g_sin * sin(q0) + g_cos * cos(q0) + spring_k * (q0 - spring_rest)) / stiffness
         q_link, qd_link = q0 - sag - math.copysign(half_lash, sag) if sag else q0, 0.0
     else:
         q_link, qd_link = q0, 0.0
@@ -329,11 +336,11 @@ def simulate(servo: Servo, truth: Truth, tape: Tape, controller: Controller, see
             if half_lash:
                 deflection = deflection - half_lash if deflection > half_lash else deflection + half_lash if deflection < -half_lash else 0.0
             spring = stiffness * deflection + (gear_damping * (qd - qd_link) if deflection else 0.0)
-            qd_link += dt * (spring - (g_sin * sin(q_link) + g_cos * cos(q_link))) / link_inertia
+            qd_link += dt * (spring - (g_sin * sin(q_link) + g_cos * cos(q_link)) - spring_k * (q_link - spring_rest)) / link_inertia
             q_link += qd_link * dt
             drive = tau_applied - spring
         else:
-            drive = tau_applied - (g_sin * sin(q) + g_cos * cos(q))
+            drive = tau_applied - (g_sin * sin(q) + g_cos * cos(q)) - spring_k * (q - spring_rest)
         if ripple_k:
             drive -= ripple_cos * math.cos(ripple_k * q + ripple_phase) + ripple_sin * math.sin(ripple_k * q + ripple_phase)
         stick = static
