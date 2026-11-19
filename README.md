@@ -150,8 +150,12 @@ uv venv && uv pip install -e ".[test]" && uv run pytest -q
 PIDTUNA_WORKERS=2 uv run pytest -q    # cap the simulator's process pool on a shared machine
 ```
 
-`examples/validate.py` checks every equation against simulated joints whose truth is known; `examples/robots.py` runs the
-factory / analytic / tuned comparison on every robot kind.
+`examples/validate.py` checks every equation against simulated joints whose truth is known; `examples/robots.py` tunes every robot
+morphology (`pidtuna.plants.morphologies`: lever, mass on a spring, conveyor, crab claw, RR arm, XY table, five-bar, gantry, six-axis arm,
+hands of 2-9 motors) from a deliberately wrong description and grades it against the oracle - `results.json` (schema in its docstring)
+plus one `report.html` per robot - and, with `--compare`, runs the factory / analytic / tuned comparison.
+`PIDTUNA_ACCEPTANCE=all uv run pytest tests/test_acceptance_oracle.py -k <morphology>` is the same grading as a test (the one-joint
+cases run in the default suite).
 
 ## Licence
 

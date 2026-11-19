@@ -1,11 +1,44 @@
-"""Every kind of robot, three sets of gains each: factory, the analytic starting point, and the tuned result (virtual).
+"""Every robot morphology, tuned from a WRONG description and graded against the oracle - plus the older factory / analytic / tuned comparison.
 
-    python examples/robots.py --out /tmp/pidtuna-robots [--only lever conveyor ...] [--no-oracle]      # needs pidtuna[arm]
+    python examples/robots.py --out /tmp/pidtuna-gallery [--only lever rr_arm ...] [--seeds 0 1]      # needs pidtuna[arm]
+    python examples/robots.py --compare --out /tmp/pidtuna-robots [--only lever conveyor ...]         # the older comparison
 
-It covers the actuator level and whole robots: a lever, a conveyor belt, a 6-axis arm, a cartesian gantry, a five-bar arm and
-robot hands of 2-9 motors - before and after for each, the analytic answer as the initial point, then tuning. All virtual.
+The gallery (default): for each morphology in ``pidtuna.plants.morphologies.MORPHOLOGIES`` and each description seed, ``case(name,
+description_seed=seed)`` builds the hidden plant and a description of it that is wrong (inertia x0.5-2, friction x0-2, noise), the analytic
+start from that description and the nominal feed-forward; ``tune`` / ``tune_arm`` run from there with the oracle on, exactly as
+``tests/test_acceptance_oracle.py`` does, and the result is graded by the same thresholds. It writes, into ``--out``:
 
-For each robot:
+- ``results.json`` - the summary table (schema below);
+- ``results.md`` - the same table as Markdown;
+- ``<robot>/seed<k>/report.html`` - ``tuning.log.to_html``: every stage, rung and candidate of that tune.
+
+``results.json`` (schema ``pidtuna/oracle-gallery-1``; the website re-exports from it)::
+
+    {"schema": "pidtuna/oracle-gallery-1",
+     "thresholds": {"closed_form_tolerance": 0.2, "max_regret": 0.15, "min_wrongness": 1.25},
+     "rows": [{                                   # one per (robot, description seed)
+        "robot": "lever", "title": str, "dof": int, "description_seed": int, "unit": "mrad" | "mm",
+        "exact_closed_form": bool,                # the 20 % closed-form check applies (the one-joint plants)
+        "pass": bool, "seconds": float, "report": "lever/seed0/report.html",
+        "joints": [{
+            "joint": str, "inertia_ratio": float, # described J / true J
+            "as_found": {"kp", "kd", "cost"},     # cost: the oracle's (stop p90 + tracking RMS, each over as found's): as found = 2
+            "seed": {"kp", "kd"},                 # the analytic start from the wrong description
+            "tuned": {"kp", "kd", "cost"},
+            "closed_form": {"kp", "kd", "cost", "binding", "regret", "box"},   # analytic_controller on the TRUE model; cost and regret
+                                                  # (cost / search cost - 1) where its gains could play inside the guard, else null;
+                                                  # box (one-joint plants): {"regret", "kp", "kd", "points", "check_tuned_cost"} - the
+                                                  # best regret of the closed form and its +-20 % corners on the oracle's tapes
+            "search": {"kp", "kd", "cost", "gain_margin"},               # the best admissible PD the brute-force grid found; its gain
+                                                  # margin on the true loop model (the closed form holds objective.gain_margin = 2)
+            "regret": float,                      # tuned cost / search cost - 1
+            "closed_form_error": {"kp", "kd"},    # tuned / closed form - 1
+            "checks": {"regret": bool, "closed_form": bool | null},
+            "pass": bool}]}]}
+
+Costs and gains are SI at the joint output (N.m/rad, N.m.s/rad; a linear axis N/m, N.s/m). NaN is written as null.
+
+The comparison (``--compare``): for the older robot list, three sets of gains each - factory, the analytic starting point, the tuned result:
 - factory   the gains it ships with (deliberately conservative defaults, as a vendor or a first bring-up would set);
 - analytic  ``analytic.analytic_controller`` on what the DESCRIPTION knows (CAD / mass matrix, datasheet friction, the configured
             loop and sensors) - computed before any tuning motion;
@@ -28,12 +61,13 @@ from pathlib import Path
 import numpy as np
 
 from pidtuna import config, tapes
+from pidtuna import gains as gainlib
 from pidtuna.analytic import LoopModel, analytic_controller, candidate, limits, loop_of_truth
 from pidtuna.arm import coordinated_tapes, eased, tune_arm
 from pidtuna.plants.servo_sim import ServoSim
 from pidtuna.score import score
 from pidtuna.tune import evaluate, tune
-from pidtuna.types import Controller, Feedforward, Objective, PlantModel, Tape
+from pidtuna.types import Controller, Feedforward, Gains, Objective, PlantModel, Tape
 
 VIRTUAL_GUARD = (0.001, 1000.0)  # sim only: factory gains are deliberately soft; a finger joint's analytic point sits ~700x above them
 GOAL = Objective()
@@ -326,19 +360,190 @@ def _tool_error(sim, path: Path, site: str, played: dict) -> dict:
 ROBOTS = ("lever", "conveyor", "ur5e", "gantry", "five_bar", "hand_2", "hand_3", "hand_6", "hand_9")
 
 
+GALLERY_SCHEMA = "pidtuna/oracle-gallery-1"
+# the acceptance test's thresholds (tests/test_acceptance_oracle.py, the ruler): mirrored here to grade, never moved to pass
+CLOSED_FORM_TOLERANCE, MAX_REGRET, MIN_WRONGNESS = 0.20, 0.15, 1.25
+
+
+def _finite(value: float | None) -> float | None:
+    return None if value is None or not math.isfinite(value) else float(value)
+
+
+def _search_margin(plant, servo, gains) -> float | None:
+    """The gain margin ``gains`` leave on the plant's TRUE loop model (what the closed form holds at objective.gain_margin)."""
+
+    from pidtuna.analytic import gain_margin
+    from pidtuna.oracle import true_loop, true_model
+
+    model, loop = true_model(plant), true_loop(plant, servo)
+    if model is None or loop is None:
+        return None
+    return _finite(gain_margin(model.inertia_kg_m2, model.viscous_nm_s_rad, gains, loop, model.stiffness_nm_rad))
+
+
+def closed_form_box(morphology, tuning, name: str, ideal) -> dict | None:
+    """The best regret any gains within the closed-form tolerance can reach: the closed form and its +-20 % corners in kp and kd, played on
+    the oracle's own tapes against the same as-found reference and gates. Above MAX_REGRET, no gains pass both checks - the one-joint
+    acceptance is then unreachable for any tuner, not missed by this one. ``check``: the tuned gains' cost recomputed here (must equal
+    the oracle's ``tuned_cost``, else the box ran on other tapes)."""
+
+    from pidtuna.tune import cost, evaluate, rejections
+    from pidtuna.types import held_feedforward
+
+    closed = ideal.closed_form
+    if closed is None or morphology.arm_plant is not None:
+        return None
+    servo, plant, objective = morphology.servo, morphology.plant, morphology.objective
+    feedforward = held_feedforward(morphology.feedforward, servo)
+    held = [tapes.within_torque(tape, servo, tuning.models[name]) for tape in tapes.evaluation(servo, seed=1)]
+    steps = (1.0 - CLOSED_FORM_TOLERANCE, 1.0, 1.0 + CLOSED_FORM_TOLERANCE)
+    box = [Gains(closed.kp * kp, closed.kd * kd) for kp in steps for kd in steps]
+    box = [gains for gains in box if gainlib.within(gains, servo)]
+    controllers = [Controller(servo.gains, feedforward, label="as found"), Controller(tuning.gains[name], feedforward, label="tuned")]
+    controllers += [Controller(gains, feedforward, label="box") for gains in box]
+    played = evaluate(plant, controllers, held, objective.repeats)
+    reference = played[0][0]
+    gates = {"ringing_mrad": ideal.info["ringing_mrad"], "chatter_nm": ideal.info["chatter_nm"]}
+    best = None
+    for gains, (result, _) in zip(box, played[2:]):
+        if not rejections(result, reference, objective, **gates):
+            value = cost(result, reference, objective)
+            if best is None or value < best[0]:
+                best = (value, gains)
+    return {"regret": None if best is None else best[0] / ideal.search_cost - 1.0, "kp": None if best is None else best[1].kp,
+            "kd": None if best is None else best[1].kd, "points": len(box), "check_tuned_cost": cost(played[1][0], reference, objective)}
+
+
+def grade(morphology, tuning) -> dict:
+    """One gallery row: per joint the tuned, closed-form and search-ideal gains and costs, and the acceptance test's verdicts."""
+
+    from pidtuna.oracle import closed_form_ideal
+
+    joints, every = [], True
+    seeds = morphology.seed if isinstance(morphology.seed, dict) else {morphology.servo.name: morphology.seed}
+    for name, ideal in (tuning.ideal or {}).items():
+        servo = morphology.servo if morphology.arm_plant is None else morphology.arm_plant.arm.joint(name)
+        plant = morphology.plant if morphology.arm_plant is None else morphology.arm_plant.joint(name, holds={})
+        tuned, closed = tuning.gains[name], ideal.closed_form
+        binding = closed_form_ideal(plant, servo, morphology.objective)[1]["binding"]
+        regret_ok = bool(math.isfinite(ideal.regret) and ideal.regret <= MAX_REGRET)
+        error = {term: getattr(tuned, term) / getattr(closed, term) - 1.0 if closed is not None and getattr(closed, term) else None for term in ("kp", "kd")}
+        closed_ok = None
+        if morphology.exact_closed_form:
+            # pytest.approx(want, rel=0.2): |got - want| <= 0.2 |want|
+            closed_ok = closed is not None and all(abs(getattr(tuned, term) - getattr(closed, term)) <= CLOSED_FORM_TOLERANCE * abs(getattr(closed, term))
+                                                   for term in ("kp", "kd"))  # fmt: skip
+        passed = regret_ok and closed_ok is not False
+        every &= passed
+        closed_cost = _finite(ideal.closed_form_cost)
+        joints.append({
+            "joint": name, "inertia_ratio": morphology.inertia_ratio[name],
+            "as_found": {"kp": servo.gains.kp, "kd": servo.gains.kd, "cost": 2.0},
+            "seed": {"kp": seeds[name].kp, "kd": seeds[name].kd},
+            "tuned": {"kp": tuned.kp, "kd": tuned.kd, "cost": _finite(ideal.tuned_cost)},
+            "closed_form": None if closed is None else {"kp": closed.kp, "kd": closed.kd, "cost": closed_cost, "binding": binding,
+                                                        "regret": None if closed_cost is None or not ideal.search_cost else closed_cost / ideal.search_cost - 1.0,
+                                                        "box": closed_form_box(morphology, tuning, name, ideal) if morphology.exact_closed_form else None},
+            "search": {"kp": ideal.search.kp, "kd": ideal.search.kd, "cost": _finite(ideal.search_cost), "gain_margin": _search_margin(plant, servo, ideal.search)},
+            "regret": _finite(ideal.regret), "closed_form_error": error, "checks": {"regret": regret_ok, "closed_form": closed_ok}, "pass": passed,
+        })  # fmt: skip
+    wrong = max(max(ratio, 1.0 / ratio) for ratio in morphology.inertia_ratio.values()) >= MIN_WRONGNESS
+    return {"robot": morphology.name, "title": morphology.title, "dof": morphology.dof, "description_seed": morphology.description_seed, "unit": morphology.unit,
+            "exact_closed_form": morphology.exact_closed_form, "description_wrong_enough": wrong, "pass": bool(every and wrong and joints), "joints": joints}
+
+
+def gallery_case(name: str, seed: int, out: Path, log=lambda _: None) -> dict:
+    """Tune one morphology from one wrong description, as the acceptance test does; write its report; return its graded row."""
+
+    from pidtuna.plants.morphologies import case
+
+    started = time.time()
+    morphology = case(name, description_seed=seed)
+    if morphology.arm_plant is None:
+        tuning = tune(morphology.servo, morphology.plant, morphology.objective, feedforward=morphology.feedforward, seed=morphology.seed, oracle=True, log=log)
+    else:
+        tuning = tune_arm(morphology.arm_plant, morphology.objective, feedforward=morphology.feedforward, seeds=morphology.seed, oracle=True, log=log)
+    report = Path(name) / f"seed{seed}" / "report.html"
+    tuning.log.to_html(out / report, title=f"pidtuna: {morphology.title}, description seed {seed}")
+    row = grade(morphology, tuning)
+    row.update(seconds=time.time() - started, report=str(report), notes=list(tuning.notes))
+    return row
+
+
+def _fmt(value, spec: str = ".3g") -> str:
+    return "-" if value is None else format(value, spec)
+
+
+def table_markdown(rows: list[dict]) -> str:
+    """The summary table: one line per (robot, seed, joint)."""
+
+    lines = ["| robot | seed | dof | joint | as-found cost | tuned cost | tuned kp / kd | closed-form ideal kp / kd (bound by) | tuned vs closed form "
+             "| search-ideal cost | regret | closed-form regret | best regret within 20 % of the closed form | search GM | pass |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for row in rows:
+        for joint in row["joints"]:
+            closed, error = joint["closed_form"] or {}, joint["closed_form_error"]
+            lines.append(f"| {row['robot']} | {row['description_seed']} | {row['dof']} | {joint['joint']} | {_fmt(joint['as_found']['cost'])} | {_fmt(joint['tuned']['cost'])} "
+                         f"| {_fmt(joint['tuned']['kp'], '.4g')} / {_fmt(joint['tuned']['kd'], '.4g')} "
+                         f"| {_fmt(closed.get('kp'), '.4g')} / {_fmt(closed.get('kd'), '.4g')} ({closed.get('binding', '-')}) "
+                         f"| {_fmt(error['kp'], '+.0%')} / {_fmt(error['kd'], '+.0%')} | {_fmt(joint['search']['cost'])} | {_fmt(joint['regret'], '.3f')} "
+                         f"| {_fmt(closed.get('regret'), '.2f')} | {_fmt((closed.get('box') or {}).get('regret'), '.2f')} "
+                         f"| {_fmt(joint['search']['gain_margin'], '.2f')} | {'PASS' if joint['pass'] else 'FAIL'} |")  # fmt: skip
+    return "\n".join(lines) + "\n"
+
+
+def write_gallery(rows: list[dict], out: Path) -> None:
+    document = {"schema": GALLERY_SCHEMA, "thresholds": {"closed_form_tolerance": CLOSED_FORM_TOLERANCE, "max_regret": MAX_REGRET, "min_wrongness": MIN_WRONGNESS},
+                "rows": rows}
+    (out / "results.json").write_text(json.dumps(config._clean(document), indent=1) + "\n")
+    (out / "results.md").write_text(table_markdown(rows))
+
+
+def gallery(out: Path, names, seeds, log=lambda _: None) -> list[dict]:
+    """Run every (morphology, seed) one at a time; rewrite results.json after each, merging rows already there."""
+
+    from pidtuna.plants.morphologies import MORPHOLOGIES
+
+    path = out / "results.json"
+    rows = json.loads(path.read_text())["rows"] if path.is_file() else []
+    for name in names:
+        for seed in seeds:
+            row = gallery_case(name, seed, out, log=log)
+            rows = [other for other in rows if (other["robot"], other["description_seed"]) != (name, seed)] + [row]
+            order = {robot: index for index, robot in enumerate(MORPHOLOGIES)}
+            rows.sort(key=lambda item: (order.get(item["robot"], len(order)), item["description_seed"]))
+            write_gallery(rows, out)
+            verdicts = "; ".join(f"{joint['joint']} regret {_fmt(joint['regret'], '.3f')}" + (f", kp {_fmt(joint['closed_form_error']['kp'], '+.0%')} kd "
+                                 f"{_fmt(joint['closed_form_error']['kd'], '+.0%')} vs closed form" if row["exact_closed_form"] else "") for joint in row["joints"])  # fmt: skip
+            print(f"{name} seed {seed} ({row['seconds']:.0f} s): {'PASS' if row['pass'] else 'FAIL'} - {verdicts}", flush=True)
+    return rows
+
+
 def main(argv=None) -> int:
+    from pidtuna.plants.morphologies import MORPHOLOGIES
+
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--only", nargs="*", default=list(ROBOTS))
+    parser.add_argument("--only", nargs="*", default=None, help="morphologies (gallery) or robots (--compare); default: all")
+    parser.add_argument("--seeds", nargs="*", type=int, default=[0, 1], help="description seeds (gallery)")
+    parser.add_argument("--compare", action="store_true", help="the older factory / analytic / tuned comparison instead of the oracle gallery")
     parser.add_argument("--verbose", action="store_true", help="print the tuner's log")
-    parser.add_argument("--no-oracle", action="store_true", help="skip the oracle's brute-force search per joint (tuning.ideal)")
+    parser.add_argument("--no-oracle", action="store_true", help="--compare only: skip the oracle's brute-force search per joint (tuning.ideal)")
     arguments = parser.parse_args(argv)
     arguments.out.mkdir(parents=True, exist_ok=True)
+    log = (lambda line: print(line, flush=True)) if arguments.verbose else (lambda _: None)
+    if not arguments.compare:
+        unknown = set(arguments.only or ()) - set(MORPHOLOGIES)
+        if unknown:
+            parser.error(f"unknown morphologies {sorted(unknown)}; choose from {', '.join(MORPHOLOGIES)}")
+        gallery(arguments.out, arguments.only or list(MORPHOLOGIES), arguments.seeds, log=log)
+        return 0
+    arguments.only = arguments.only or list(ROBOTS)
     index = json.loads((arguments.out / "index.json").read_text()) if (arguments.out / "index.json").is_file() else {}
     for name in arguments.only:
         started = time.time()
         run = single_axis if name in ("lever", "conveyor") else multi_joint
-        summary, traces = run(name, log=(lambda line: print(line, flush=True)) if arguments.verbose else (lambda _: None), oracle=not arguments.no_oracle)
+        summary, traces = run(name, log=log, oracle=not arguments.no_oracle)
         folder = arguments.out / name
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "summary.json").write_text(json.dumps(config._clean(summary), indent=1, default=str) + "\n")
