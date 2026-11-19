@@ -16,3 +16,10 @@ are off, the slides have no range (the travel guard is the stop). Truths in `pla
 `connect` closure is kept as built; ArmSim stiffens it). Truths in `plants/five_bar_truths.py`.
 
 `hand_2.xml` ... `hand_9.xml` - written by `plants/hand_truths.hand_xml`: a palm fixed to the world, fingers as open hinge chains.
+
+`rr_arm.xml` - a hand-written 2-DOF planar arm: hinges `shoulder` > `elbow` about y, swinging in the vertical x-z plane (gravity loads
+both), a 0.30 m / 1.5 kg upper arm, a 0.25 m / 0.8 kg forearm and a 0.2 kg flange with site `tool`. Contacts off, no joint ranges.
+Truths in `plants/rr_arm_truths.py`.
+
+`xy_cartesian.xml` - a hand-written 2-axis Cartesian table: horizontal slides `axis_x` (4 kg carriage, moves everything) > `axis_y`
+(1.5 kg) > a 0.5 kg tool plate with site `tool`. Gravity is perpendicular to both axes. Truths in `plants/xy_truths.py`.

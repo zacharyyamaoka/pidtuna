@@ -1,0 +1,29 @@
+<!-- A 2-DOF planar RR arm for pidtuna (hand-written; plants/rr_arm_truths.py holds its hidden truths).
+     Both hinges turn about y, so the arm swings in the vertical x-z plane and gravity loads both joints. q = 0 points a link along +x
+     (horizontal); positive q lowers it. Upper arm 0.30 m / 1.5 kg, forearm 0.25 m / 0.8 kg, a 0.2 kg tool flange with site "tool"
+     (where ArmSim folds the hidden payload). Joint armature, damping and frictionloss are 0 here: ArmSim sets them per joint from its
+     truths. Contacts are off; the hinges have no range, the runner's travel guard is the stop. -->
+<mujoco model="rr_arm">
+  <compiler angle="radian" autolimits="true"/>
+  <option gravity="0 0 -9.81">
+    <flag contact="disable"/>
+  </option>
+  <worldbody>
+    <geom name="base" type="cylinder" size="0.05 0.25" pos="0 0 0.25" contype="0" conaffinity="0" rgba="0.3 0.3 0.32 1"/>
+    <body name="upper_arm" pos="0 0 0.5">
+      <joint name="shoulder" type="hinge" axis="0 1 0" limited="false"/>
+      <inertial pos="0.15 0 0" mass="1.5" diaginertia="0.0006 0.0116 0.0116"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02" contype="0" conaffinity="0" rgba="0.85 0.55 0.15 1"/>
+      <body name="forearm" pos="0.3 0 0">
+        <joint name="elbow" type="hinge" axis="0 1 0" limited="false"/>
+        <inertial pos="0.12 0 0" mass="0.8" diaginertia="0.0002 0.0042 0.0042"/>
+        <geom type="capsule" fromto="0 0 0 0.25 0 0" size="0.015" contype="0" conaffinity="0" rgba="0.2 0.6 0.9 1"/>
+        <body name="tool_body" pos="0.25 0 0">
+          <inertial pos="0 0 0" mass="0.2" diaginertia="0.0001 0.0001 0.0001"/>
+          <geom type="sphere" size="0.025" contype="0" conaffinity="0" rgba="0.6 0.6 0.65 1"/>
+          <site name="tool" pos="0 0 0" size="0.008"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>
