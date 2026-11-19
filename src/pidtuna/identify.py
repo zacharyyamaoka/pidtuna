@@ -105,7 +105,10 @@ def rows_of(
         # WHY a row is kept only if its whole derivative window is moving (measured): a stick at a reversal is a kink
         # in velocity, and a 110 ms polynomial straddling it smears qdd - on a geared servo that read +44 % inertia and +48 % viscous
         slow = np.abs(qd) < max(MIN_SPEED_RAD_S, band_rad_s)
-        near_slow = np.convolve(slow.astype(float), np.ones(2 * _half_rows(window.t) + 1), mode="same") > 0
+        # WHY the centred slice of the full convolution, not mode="same": "same" is max(rows, kernel) long, so a run cut short after
+        # 8 rows (a finger sagging past its travel) against a 13-row kernel broke the mask's shape; for longer runs the two are equal
+        half = _half_rows(window.t)
+        near_slow = np.convolve(slow.astype(float), np.ones(2 * half + 1), mode="full")[half : half + len(slow)] > 0
         keep = ~near_slow & (np.abs(window.tau_nm) < SATURATED_FRACTION * trace.torque_cap_nm)
         keep[:4] = keep[-4:] = False  # the fit's edges have one-sided windows
         torque = interval_mean_torque(window, qd, qdd, sample_phase=sample_phase, torque_delay_s=torque_delay_s)
