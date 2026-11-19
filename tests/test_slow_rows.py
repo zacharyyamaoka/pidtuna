@@ -32,3 +32,26 @@ def test_a_run_cut_short_after_a_few_rows_is_refused_not_a_crash(rows):
     priors = PlantModel(inertia_kg_m2=0.001, viscous_nm_s_rad=0.01, coulomb_nm=0.02, source="datasheet")
     model = identify([trace], priors=priors)
     assert model.source.startswith("prior")
+
+
+def test_a_spring_on_a_linear_axis_is_fitted_not_read_as_less_inertia():
+    """Contract amendment 1: the linear actuator on a 1000 N/m spring identified J 1.30 kg against 2.5 - the regressor had no position
+    term, so on the chirp (qdd = -w^2 q) the spring read as negative inertia. With the term, J and k both come back."""
+
+    from pidtuna import tapes
+    from pidtuna.identify import identify
+    from pidtuna.plants.basic_truths import mass_spring
+    from pidtuna.plants.servo_sim import ServoSim
+    from pidtuna.types import Controller, Gains
+
+    servo, truth = mass_spring()
+    plant = ServoSim(servo, truth)
+    traces = [plant.run(tape, Controller(Gains(1000.0, 60.0))) for tape in tapes.identification(servo)]
+    try:
+        plain = identify(traces, sample_phase=0.0, linear=True).inertia_kg_m2
+    except ValueError:
+        plain = 0.0  # refused: J <= 0 - the spring read as more than all the inertia
+    sprung = identify(traces, sample_phase=0.0, linear=True, spring=True)
+    assert plain < 0.8 * truth.inertia_kg_m2  # the finding: without the term J reads low (or not at all)
+    assert sprung.inertia_kg_m2 == pytest.approx(truth.inertia_kg_m2, rel=0.15)
+    assert sprung.stiffness_nm_rad == pytest.approx(truth.spring_nm_rad, rel=0.15)

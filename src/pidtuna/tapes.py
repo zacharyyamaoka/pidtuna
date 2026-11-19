@@ -237,7 +237,11 @@ def demanded_torque(tape: Tape, servo: Servo, model: PlantModel, *, rate_hz: flo
     t = np.arange(0.0, duration_s(tape), 1.0 / rate_hz)
     q, qd, qdd = render(tape, t)
     q_abs = q + (servo.envelope.origin_rad or 0.0)
-    return np.abs(np.asarray(model.feedforward(1.0, band_rad_s=0.01).torque(q_abs, qd, qdd)))
+    torque = np.asarray(model.feedforward(1.0, band_rad_s=0.01).torque(q_abs, qd, qdd))
+    if model.linear and model.stiffness_nm_rad:
+        # a linear axis's spring pushes back from its origin (a rotary joint's spring-like term is its gravity, already in the sin/cos)
+        torque = torque + model.stiffness_nm_rad * q
+    return np.abs(torque)
 
 
 def within_torque(tape: Tape, servo: Servo, model: PlantModel, *, fraction: float = 0.8) -> Tape:

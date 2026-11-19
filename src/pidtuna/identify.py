@@ -92,9 +92,11 @@ def interval_mean_torque(trace: Trace, qd: np.ndarray, qdd: np.ndarray, *, sampl
 
 
 def rows_of(
-    traces: Iterable[Trace], *, band_rad_s: float = 0.01, sample_phase: float = 0.5, torque_delay_s: float = 0.0, linear: bool = False
+    traces: Iterable[Trace], *, band_rad_s: float = 0.01, sample_phase: float = 0.5, torque_delay_s: float = 0.0, linear: bool = False,
+    spring_origin: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Stacked (regressor, torque) over every moving, unsaturated, in-tape row; the feed-forward is part of the torque."""
+    """Stacked (regressor, torque) over every moving, unsaturated, in-tape row; the feed-forward is part of the torque. ``spring_origin``:
+    append a position column (q - origin), the spring term (None: none)."""
 
     blocks, torques = [], []
     for trace in traces:
@@ -117,10 +119,13 @@ def rows_of(
         delta = np.diff(window.t, append=window.t[-1] + (window.t[-1] - window.t[-2]))
         middle = window.t + (0.5 - sample_phase) * delta
         q_mid, qd_mid, qdd_mid = (np.interp(middle, window.t, series) for series in (window.q, qd, qdd))
-        blocks.append(regressor(q_mid[keep], qd_mid[keep], qdd_mid[keep], band_rad_s, linear))
+        block = regressor(q_mid[keep], qd_mid[keep], qdd_mid[keep], band_rad_s, linear)
+        if spring_origin is not None:
+            block = np.column_stack([block, q_mid[keep] - spring_origin])
+        blocks.append(block)
         torques.append(torque[keep])
     if not blocks:
-        return np.zeros((0, len(TERMS))), np.zeros(0)
+        return np.zeros((0, len(TERMS) + (spring_origin is not None))), np.zeros(0)
     return np.vstack(blocks), np.concatenate(torques)
 
 
@@ -149,24 +154,32 @@ def identify(
     torque_delay_s: float = 0.0,
     intervals: bool = True,
     linear: bool = False,
+    spring: bool = False,
+    spring_origin: float = 0.0,
 ) -> PlantModel:
     """The joint's model from traces; refuses (falls back to priors, ``source="prior"``) when the motion cannot tell the terms apart.
 
     WHY gravity is dropped before refusing: a joint on a vertical axis (the ``qdd`` demo) has no gravity to see, and its
     sin/cos columns are then nearly constant over a small travel - collinear with nothing useful. Dropping them is the
     honest model for that joint; a refusal is for when inertia or friction cannot be separated.
+
+    ``spring``: fit a spring term k (q - ``spring_origin``) too, into ``stiffness_nm_rad``. WHY (contract amendment 1): on a linear axis
+    on a 1000 N/m spring, without it the chirp (qdd = -w^2 q) read the spring as negative inertia - J 1.30 kg against 2.5. A rotary
+    joint's gravity about its rest pose is already its sin/cos columns.
     """
 
-    matrix, torque = rows_of(traces, band_rad_s=band_rad_s, sample_phase=sample_phase, torque_delay_s=torque_delay_s, linear=linear)
+    origin = spring_origin if spring else None
+    matrix, torque = rows_of(traces, band_rad_s=band_rad_s, sample_phase=sample_phase, torque_delay_s=torque_delay_s, linear=linear, spring_origin=origin)
     if len(torque) < 50:
         return _prior_or_raise(priors, f"{len(torque)} moving rows (< 50)")
     # WHY drop the sin column on a linear axis: its regressor is all zeros (a constant force lives in the cos column)
-    columns = ([0, 1, 2, 4] if linear else list(range(len(TERMS)))) if gravity else [0, 1, 2]
+    extra = [len(TERMS)] if spring else []
+    columns = ([0, 1, 2, 4] if linear else list(range(len(TERMS)))) + extra if gravity else [0, 1, 2] + extra
     solution, condition, residual = _solve(matrix, torque, columns)
     notes = []
     if condition > CONDITION_LIMIT and gravity:
-        solution, condition, residual = _solve(matrix, torque, [0, 1, 2])
-        columns = [0, 1, 2]
+        columns = [0, 1, 2] + extra
+        solution, condition, residual = _solve(matrix, torque, columns)
         notes.append("gravity dropped (not excited)")
     if condition > CONDITION_LIMIT or solution[0] <= 0:
         return _prior_or_raise(priors, f"ill-conditioned (cond {condition:.0f}) or J <= 0")
@@ -176,9 +189,14 @@ def identify(
     for _ in range(BOOTSTRAP_RESAMPLES if intervals else 0):
         pick = np.concatenate([blocks[index] for index in rng.integers(0, len(blocks), len(blocks))])
         draws.append(_solve(matrix[pick], torque[pick], columns)[0])
-    draws = np.array(draws) if draws else np.zeros((0, len(TERMS)))
-    ci95 = {} if not len(draws) else {name: (float(np.percentile(draws[:, index], 2.5)), float(np.percentile(draws[:, index], 97.5))) for index, name in enumerate(TERMS) if index in columns}
-    inertia, viscous, coulomb, g_sin, g_cos = (float(value) for value in solution)
+    draws = np.array(draws) if draws else np.zeros((0, len(TERMS) + len(extra)))
+    names = TERMS + (("stiffness_nm_rad",) if spring else ())
+    draws = draws if len(draws) else np.zeros((0, len(names)))
+    ci95 = {} if not len(draws) else {name: (float(np.percentile(draws[:, index], 2.5)), float(np.percentile(draws[:, index], 97.5))) for index, name in enumerate(names) if index in columns}
+    inertia, viscous, coulomb, g_sin, g_cos = (float(value) for value in solution[: len(TERMS)])
+    stiffness = float(solution[len(TERMS)]) if spring else 0.0
+    if stiffness < 0:
+        notes.append(f"stiffness {stiffness:.3g} < 0 clipped")
     if viscous < 0:
         notes.append(f"viscous {viscous:.3g} < 0 clipped (a Stribeck drop the tanh cannot hold)")
     return PlantModel(
@@ -194,6 +212,7 @@ def identify(
         source="identified" + (f" ({'; '.join(notes)})" if notes else ""),
         ci95=ci95,
         linear=linear,
+        stiffness_nm_rad=max(0.0, stiffness),
     )
 
 
