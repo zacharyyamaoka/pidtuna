@@ -7,7 +7,7 @@ import math
 
 import pytest
 
-from pidtuna import Objective, PlantModel
+from pidtuna import Gains, Objective, PlantModel
 from pidtuna import gains as gainlib
 from pidtuna.analytic import analytic_controller
 from pidtuna.oracle import closed_form_ideal, search_ideal, true_loop, true_model
@@ -48,14 +48,17 @@ def test_the_true_lever_model_carries_its_gravity_as_a_spring():
     assert gains.kp > 0 and info["binding"]
 
 
-def test_a_sim_fills_the_ideal_and_the_search_is_never_worse_than_the_tune(lever_none):
+def test_a_sim_fills_the_ideal_even_when_nothing_obeys_the_rules(lever_none):
+    """The demo lever's guard (kd at most 2x a token as-found kd) cannot reach the objective's damping band anywhere, so under contract
+    amendment 1 nothing is admissible: the oracle still fills ``ideal`` - the closed form, every grid point considered - but has no
+    search ideal to grade against (cost and regret NaN), rather than crowning gains the objective forbids."""
+
     servo, _, tuning = lever_none
     ideal = tuning.ideal[servo.name]
     assert ideal.closed_form is not None and ideal.candidates > 3
-    assert gainlib.within(ideal.search, servo)  # admissible includes the session's guard
-    assert ideal.search_cost <= ideal.tuned_cost * (1 + 1e-9) and ideal.regret >= -1e-9
-    assert ideal.tuned_cost == pytest.approx(ideal.search_cost * (1 + ideal.regret))
-    assert tuning.log.find(stage="ideal", kind="result") and tuning.log.find(stage="ideal", kind="candidate")
+    assert ideal.info["admissible"] == 0 and ideal.info["outside_rules"] > 0
+    assert math.isnan(ideal.search_cost) and math.isnan(ideal.regret)
+    assert tuning.log.find(stage="ideal", kind="result") and tuning.log.find(stage="ideal", kind="closed-form")
 
 
 def test_a_plant_that_hides_its_truth_leaves_the_ideal_none(lever_nominal):
@@ -64,10 +67,17 @@ def test_a_plant_that_hides_its_truth_leaves_the_ideal_none(lever_nominal):
 
 
 def test_the_search_is_callable_on_its_own():
-    plant, servo = _lever_plant()
-    result = search_ideal(servo, plant, Objective(repeats=1), feedforward=None)
+    """On a guard wide enough to reach the objective's band, the search finds admissible gains, never worse than the closed form (a
+    candidate that obeys every rule by construction, played too)."""
+
+    servo, truth = demo_joint("lever", gain_scale_range=(0.25, 40.0))
+    plant = ServoSim(servo, truth)
+    closed, _ = closed_form_ideal(plant, servo, Objective())
+    closed = gainlib.clip(closed, servo)
+    result = search_ideal(servo, plant, Objective(repeats=1), feedforward=None, closed_form=closed)
     assert result.candidates > 3 and math.isfinite(result.search_cost) and gainlib.within(result.search, servo)
-    assert result.search_cost <= 2.0 + 1e-9  # never worse than the as-found gains (cost 2 against themselves), which are a candidate
+    if not result.info["closed_form_rejected"]:
+        assert result.search_cost <= result.closed_form_cost * (1 + 1e-9)
     assert math.isnan(result.regret)  # no tuned gains given: no regret to report
     with pytest.raises(ValueError, match="truth"):
         search_ideal(servo, _Hidden(plant), Objective(repeats=1), feedforward=None)
@@ -111,3 +121,111 @@ def test_an_as_found_that_cannot_finish_is_never_the_search_ideal():
     result = search_ideal(servo, plant, Objective(repeats=1), feedforward=None, closed_form=closed)
     assert result.search != servo.gains
     assert math.isfinite(result.search_cost) and result.search_score.complete and result.search_score.stops > 0
+
+
+def test_the_true_loop_carries_the_sims_own_noise_not_a_worst_case():
+    """Contract amendment 1: the lever's true loop said 0.042 rad/s of velocity noise - the quantization worst case of a joint dithering a
+    count every tick - where the sim adds 0.003 rad/s and a held joint sits still between counts. The count, the delay and the gearbox
+    mode stay the truth's own."""
+
+    plant, servo = _lever_plant()
+    truth, loop = plant.truth, true_loop(plant, servo)
+    assert loop.velocity_noise_rad_s == pytest.approx(truth.velocity_noise_rad_s)
+    assert loop.position_quantum_rad == pytest.approx(2 * math.pi / truth.encoder_counts_per_output_rev)
+    assert loop.delay_s == truth.measurement_delay_s and loop.structural_hz > 0
+    _, info = closed_form_ideal(plant, servo, Objective())
+    assert "damping" not in info["binding"]  # no longer a noise proxy capping kd
+
+
+def test_the_damping_band_is_named_once_and_shared():
+    """The refine's zetas and the oracle's admissible damping come from one place: ``Objective.damping_band``."""
+
+    from pidtuna.tune import refine_zetas
+
+    for ratio in (0.6, 0.8, 1.0):
+        objective = Objective(damping_ratio=ratio)
+        low, high = objective.damping_band
+        assert low < ratio < high
+        assert (min(refine_zetas(objective)), max(refine_zetas(objective))) == pytest.approx((low, high))
+        assert ratio in refine_zetas(objective)
+
+
+def test_the_search_ideal_obeys_the_objective_and_every_bound_on_the_truth():
+    """Contract amendment 1: the ideal is the best PD the caller's rules allow - the tuner's gates, damping inside the objective's band,
+    gain margin >= Objective.gain_margin on the true loop and every analytic bound on the true loop. The first oracle crowned gains at
+    zeta 0.43 and at a gain margin of 0.85 that no tune under this objective may deliver."""
+
+    from pidtuna.analytic import gain_margin, limits
+    from pidtuna.plants.morphologies import case
+
+    crab = case("crab_claw", description_seed=0)
+    objective = Objective(repeats=1)
+    closed, _ = closed_form_ideal(crab.plant, crab.servo, objective)
+    result = search_ideal(crab.servo, crab.plant, objective, feedforward=crab.feedforward, closed_form=closed)
+    model, loop = true_model(crab.plant), true_loop(crab.plant, crab.servo)
+    _, zeta = gainlib.bandwidth_of(result.search, model)
+    low, high = objective.damping_band
+    assert low - 1e-6 <= zeta <= high + 1e-6
+    assert gain_margin(model.inertia_kg_m2, model.viscous_nm_s_rad, result.search, loop, model.stiffness_nm_rad) >= objective.gain_margin
+    assert all(limits(model, loop, result.search, margin=objective.gain_margin, min_damping=low).values())
+    assert result.info["outside_rules"] > 0  # the grid still offers them; the rules refuse them
+
+
+def test_an_arm_ideal_steps_down_until_the_coordinated_check_passes():
+    """Contract amendment 1: an arm joint's ideal must pass the same coordinated check ``tune_arm`` applies, so a back-off the arm forces
+    is not regret. Here joint a saturates with the whole arm moving above kp 50 and b is fine: a steps down its own admissible list
+    (cheapest first, each step >= 5 % softer in wn) to the cheapest that passes; b keeps its per-joint ideal."""
+
+    from pidtuna.oracle import step_down
+
+    ranked = {"a": [(Gains(80.0, 1.0), 0.10, 40.0), (Gains(78.0, 1.0), 0.11, 39.5), (Gains(60.0, 1.0), 0.20, 34.0), (Gains(45.0, 1.0), 0.30, 30.0),
+                    (Gains(30.0, 1.0), 0.50, 24.0)],
+              "b": [(Gains(10.0, 0.1), 0.05, 20.0), (Gains(8.0, 0.1), 0.07, 18.0)]}  # fmt: skip
+    seen = []
+
+    def assess(choice):
+        seen.append(dict(choice))
+        offenders = ["a"] if choice["a"].kp > 50 else []
+        return offenders, offenders, None
+
+    index, history, resolved = step_down(ranked, assess)
+    assert resolved and ranked["a"][index["a"]][0].kp == 45.0 and index["b"] == 0
+    assert [choice["a"].kp for choice in seen] == [80.0, 60.0, 45.0]  # 78 is not 5 % softer than 80: skipped
+    never = step_down(ranked, lambda choice: (["a"], ["a"], None))
+    assert not never[2] and ranked["a"][never[0]["a"]][0].kp == 30.0  # nothing softer left: it stops, unresolved
+
+
+class _TwoAxes:
+    """Two independent ServoSim axes behind the ArmPlant seam (no MuJoCo): fast, and each joint knows its truth."""
+
+    def __init__(self, arm, truths):
+        self.arm, self.truths = arm, truths
+
+    def joint(self, name, *, holds=None):
+        return ServoSim(self.arm.joint(name), self.truths[name])
+
+    def run_arm(self, tapes_by_joint, controllers):
+        return {name: ServoSim(self.arm.joint(name), self.truths[name]).run(tape, controllers.get(name) or self.arm.joint(name).as_found)
+                for name, tape in tapes_by_joint.items()}  # fmt: skip
+
+
+def test_tune_arm_grades_each_joint_against_an_ideal_that_passed_the_arm_check(monkeypatch):
+    """The arm oracle runs the coordinated check on the joints' ideals together (``oracle.coordinated_ideals``), and every joint's ideal
+    says how that went."""
+
+    from pidtuna import oracle as oracle_module
+    from pidtuna.arm import tune_arm
+    from pidtuna.plants.servo_sim import Truth
+    from pidtuna.types import Arm, Envelope, Servo
+
+    calls = []
+    real = oracle_module.coordinated_ideals
+    monkeypatch.setattr(oracle_module, "coordinated_ideals", lambda *args, **kwargs: calls.append(args) or real(*args, **kwargs))
+    axis = lambda name: Servo(name=name, gains=Gains(kp=2.0, kd=0.2), envelope=Envelope(travel_rad=0.3, max_speed_rad_s=1.0, max_torque_nm=5.0, origin_rad=0.0,
+                              gain_scale_range=(0.05, 20.0)), torque_limit_nm=5.0)  # fmt: skip
+    truth = Truth(inertia_kg_m2=0.02, viscous_nm_s_rad=0.05, coulomb_nm=0.05, torque_bandwidth_hz=800.0, velocity_noise_rad_s=0.002)
+    arm = Arm(name="two axes", joints=(axis("a"), axis("b")))
+    result = tune_arm(_TwoAxes(arm, {"a": truth, "b": truth}), Objective(repeats=1), oracle=True)
+    assert calls and set(result.ideal) == {"a", "b"}
+    assert all("arm_check" in ideal.info for ideal in result.ideal.values())
+    assert result.log.find(stage="ideal", kind="arm check")

@@ -195,7 +195,7 @@ def test_a_chatter_stop_caps_kd_not_the_bandwidth():
     kd held to the budget, damping falls, never below 0.5). On the simulated conveyor and XY table the best gains sat one rung past the
     chatter stop at the same kp with less kd; the sweep must go on raising kp with kd held, and the grid must stay under that kd."""
 
-    from pidtuna.tune import MIN_DAMPING, sweep
+    from pidtuna.tune import sweep
     from pidtuna.types import PlantModel
 
     servo, plant = _noisy_joint()
@@ -207,9 +207,11 @@ def test_a_chatter_stop_caps_kd_not_the_bandwidth():
     after = rows[first_chatter + 1 :]
     assert after and all(row["kd"] <= kd_cap * (1 + 1e-9) for row in after)
     quiet = max(row["wn"] for row in rows if not row["rings"])
-    # held at the rung below (1/1.2 of the chatter rung's kd), kd damps 0.5 at 0.8 / 0.5 / 1.2 = 1.33x the chatter rung's bandwidth
-    assert quiet >= 1.3 * rows[first_chatter]["wn"], (why, [(round(row["wn"], 1), round(row["kd"], 3), row["why"]) for row in rows])
-    assert min(row["zeta"] for row in after) >= MIN_DAMPING - 1e-9
+    # held at the rung below (1/1.2 of the chatter rung's kd), kd still damps the band's floor (0.65) at 0.8 / 0.65 / 1.2 = 1.03x the
+    # chatter rung's bandwidth - the climb goes on past it with kd held, and stops where damping would leave the objective's band
+    floor = Objective().damping_band[0]
+    assert quiet >= rows[first_chatter]["wn"], (why, [(round(row["wn"], 1), round(row["kd"], 3), row["why"]) for row in rows])
+    assert min(row["zeta"] for row in after) >= floor - 1e-9
     assert onset is None and limits["wn_damping"] == pytest.approx(quiet)
 
     result = tune(servo, plant, Objective(repeats=1), oracle=False)
@@ -217,7 +219,7 @@ def test_a_chatter_stop_caps_kd_not_the_bandwidth():
     assert verdict["kd_ceiling"] is not None and tuned.kd <= verdict["kd_ceiling"] * (1 + 1e-9)
     inertia = result.models["noisy"].inertia_kg_m2
     # the deploy ceiling is past where the held kd still damps 0.8 - no longer the chatter rung
-    assert verdict["wn_max"] >= 1.25 * verdict["kd_ceiling"] / (2 * 0.8 * inertia), (verdict, result.notes)
+    assert verdict["wn_max"] >= 1.15 * verdict["kd_ceiling"] / (2 * 0.8 * inertia), (verdict, result.notes)
 
 
 def test_a_gap_between_an_admissible_and_a_rejected_level_is_bisected():
@@ -433,3 +435,16 @@ def test_a_run_with_a_broken_clock_is_not_complete():
     assert score(trace).complete
     broken = replace(trace, t=np.concatenate(([np.nan], t[1:])))
     assert not score(broken).complete
+
+
+def test_a_described_spring_is_identified_with_the_joint():
+    """The tune identifies with a position term when the description states a spring on a linear axis, so the inertia that maps wn to kp
+    is the carriage's (2.5 kg), not what the spring leaves of it on the chirp (1.30 kg read before)."""
+
+    from pidtuna.plants.morphologies import case
+
+    spring = case("mass_spring", description_seed=0)
+    result = tune(spring.servo, spring.plant, Objective(repeats=1), feedforward=spring.feedforward, seed=spring.seed, oracle=False)
+    model = result.models["mass_spring"]
+    assert model.inertia_kg_m2 == pytest.approx(spring.plant.truth.inertia_kg_m2, rel=0.2), model
+    assert model.stiffness_nm_rad == pytest.approx(spring.plant.truth.spring_nm_rad, rel=0.2), model

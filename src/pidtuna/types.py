@@ -377,6 +377,18 @@ class Objective:
     # WHY 2 mrad: an absolute ringing ceiling - however noisy the joint, a computed threshold never exceeds it
     ringing_cap_mrad: float = 2.0
 
+    @property
+    def damping_band(self) -> tuple[float, float]:
+        """The damping ratios this objective admits: ``damping_ratio`` - DAMPING_BAND_BELOW to + DAMPING_BAND_ABOVE. The tuner's refine
+        tries the two ends and the ratio itself; the oracle admits nothing outside it (contract amendment 1); a kd held to the noise
+        budget may lower damping only to the band's floor."""
+
+        return round(self.damping_ratio - DAMPING_BAND_BELOW, 6), round(self.damping_ratio + DAMPING_BAND_ABOVE, 6)
+
+
+# WHY asymmetric: under-damping rings and overshoots past a stop; a little over-damping only slows the approach
+DAMPING_BAND_BELOW, DAMPING_BAND_ABOVE = 0.15, 0.2
+
 
 class _AsDescribed:
     """The default feed-forward: what the description says the robot runs now (``Servo.feedforward``, zero unless stated)."""

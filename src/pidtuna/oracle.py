@@ -17,7 +17,7 @@ tuned, as-found and closed-form gains are candidates too, so the search's best i
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -25,11 +25,11 @@ import numpy as np
 
 from . import gains as gainlib
 from . import tapes as tape_math
-from .analytic import LoopModel, analytic_controller, loop_of_truth
+from .analytic import LoopModel, analytic_controller, limits, loop_of_truth
 from .log import TuningLog
 from .score import hold_noise_mrad
 from .tune import RINGING_FLOOR_MRAD, cheapest, cost, evaluate, rejections
-from .types import AS_DESCRIBED, Controller, Feedforward, Gains, IdealResult, Objective, Plant, PlantModel, Score, Servo, Tape, Tuning, held_feedforward
+from .types import AS_DESCRIBED, Controller, Feedforward, Gains, IdealResult, Objective, Plant, PlantModel, Score, Servo, Tape, Trace, Tuning, held_feedforward
 
 COARSE_STEP = 1.4  # wn ratio between coarse levels
 COARSE_BAND = (1.0 / 6.0, 3.0)  # the coarse band around the closed-form wn (clipped to the guard)
@@ -136,7 +136,14 @@ def search_ideal(
     ``tapes``: what every candidate plays (default: the joint's held-out evaluation tapes, seed 1, eased by ``model``). ``reference``:
     the as-found gains' score on them, and ``tuned_score`` the tuned gains' (both measured here when not given). ``ringing_mrad`` /
     ``chatter_nm``: the gates' thresholds (default: as ``tune`` derives them from the as-found run). ``model``: the J and b that map
-    the grid (default: the plant's truth). Admissible = every ``tune.rejections`` gate passes and the gains sit inside the servo's guard.
+    the grid (default: the plant's truth).
+
+    Admissible (contract amendment 1: the best PD the caller's rules allow, on the truth) = inside the servo's guard, every
+    ``tune.rejections`` gate passes, damping inside ``objective.damping_band``, and every analytic bound holds on the TRUE loop
+    (``analytic.limits``: gain margin >= ``objective.gain_margin``, the band's damping floor, one encoder count, the structural mode, the
+    linear range). A grid point outside the rules is not played (``info["outside_rules"]`` counts them); the tuned and closed-form
+    gains always play, so their costs are known whichever side of the rules they fall. ``info["ranked"]``: every admissible
+    candidate, cheapest first, as (gains, cost, wn, score) - what an arm's coordinated check steps down through.
     """
 
     objective = objective or Objective()
@@ -167,16 +174,33 @@ def search_ideal(
 
     rows: list[dict[str, Any]] = []
     seen: set[Gains] = set()
+    loop = true_loop(plant, servo)
+    band_low, band_high = objective.damping_band
+    outside_rules = 0
 
-    def play(gains_list: Sequence[Gains], label: str) -> None:
+    def broken_rules(gains: Gains) -> list[str]:
+        """The caller's rules ``gains`` break on the truth: damping outside the objective's band, any analytic bound on the true loop."""
+
+        _, zeta = gainlib.bandwidth_of(gains, model)
+        reasons = [] if band_low - 1e-6 <= zeta <= band_high + 1e-6 else [f"damping {zeta:.2f} outside the objective's band {band_low:g}-{band_high:g}"]
+        if loop is not None:
+            failed = [name for name, ok in limits(model, loop, gains, margin=objective.gain_margin, min_damping=band_low).items() if not ok]
+            reasons += [f"breaks the {', '.join(failed)} bound on the true loop"] if failed else []
+        return reasons
+
+    def play(gains_list: Sequence[Gains], label: str, *, always: bool = False) -> None:
+        nonlocal outside_rules
         fresh = []
         for gains in gains_list:
             if gains not in seen and gainlib.within(gains, servo):
                 seen.add(gains)
+                if not always and broken_rules(gains):
+                    outside_rules += 1  # inadmissible whatever it scores: not worth a run
+                    continue
                 fresh.append(gains)
         controllers = [Controller(gains, ff, label=f"{label} kp {gains.kp:.4g} kd {gains.kd:.4g}") for gains in fresh]
         for controller, (result, _) in zip(controllers, evaluate(plant, controllers, tape_set, repeats)):
-            reasons = rejections(result, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm)
+            reasons = rejections(result, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm) + broken_rules(controller.gains)
             wn, zeta = gainlib.bandwidth_of(controller.gains, model)
             row = {"gains": controller.gains, "score": result, "cost": cost(result, reference, objective), "rejected": reasons, "wn": wn, "zeta": zeta}
             rows.append(row)
@@ -188,30 +212,35 @@ def search_ideal(
     # only if it finished with stop evidence - a finger sagging past its travel is not an ideal)
     seen.add(servo.gains)
     rows.append({"gains": servo.gains, "score": reference, "cost": cost(reference, reference, objective),
-                 "rejected": rejections(reference, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm),
+                 "rejected": rejections(reference, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm) + broken_rules(servo.gains),
                  "wn": gainlib.bandwidth_of(servo.gains, model)[0], "zeta": gainlib.bandwidth_of(servo.gains, model)[1]})  # fmt: skip
     if tuned is not None and tuned_score is not None and tuned not in seen:
         seen.add(tuned)
-        reasons = rejections(tuned_score, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm)
+        reasons = rejections(tuned_score, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm) + broken_rules(tuned)
         rows.append({"gains": tuned, "score": tuned_score, "cost": cost(tuned_score, reference, objective), "rejected": reasons,
                      "wn": gainlib.bandwidth_of(tuned, model)[0], "zeta": gainlib.bandwidth_of(tuned, model)[1]})  # fmt: skip
-    play([gains for gains in (tuned, closed_form) if gains is not None], "named")
+    play([gains for gains in (tuned, closed_form) if gains is not None], "named", always=True)
     play(_grid(model, servo, levels, COARSE_ZETAS), "coarse")
     best = cheapest(rows) or rows[0]
     play(_grid(model, servo, [min(max(best["wn"] * step, floor), ceiling) for step in FINE_WN],
                [max(0.05, best["zeta"] + step) for step in FINE_ZETA] if math.isfinite(best["zeta"]) else COARSE_ZETAS), "fine")  # fmt: skip
     admissible = [row for row in rows if not row["rejected"] and math.isfinite(row["cost"])]
-    best = cheapest(rows) or rows[0]
+    best = cheapest(rows)
+    if best is None:
+        # nothing the rules allow (a guard whose kd cannot reach the objective's damping band, say): no ideal to grade against
+        best = {**rows[0], "cost": math.nan}
 
     tuned_row = next((row for row in rows if tuned is not None and row["gains"] == tuned), None)
     tuned_cost = tuned_row["cost"] if tuned_row is not None else math.nan
     closed_row = next((row for row in rows if closed_form is not None and row["gains"] == closed_form), None)
-    regret = tuned_cost / best["cost"] - 1.0 if best["cost"] > 0 and math.isfinite(tuned_cost) else math.nan
+    regret = tuned_cost / best["cost"] - 1.0 if math.isfinite(best["cost"]) and best["cost"] > 0 and math.isfinite(tuned_cost) else math.nan
     log(f"  oracle: search ideal kp {best['gains'].kp:.4g} kd {best['gains'].kd:.4g} (cost {best['cost']:.3g}, {len(rows)} candidates); "
         f"tuned cost {tuned_cost:.3g}, regret {regret:.3g}")
     return IdealResult(closed_form=closed_form, search=best["gains"], search_cost=best["cost"], tuned_cost=tuned_cost, regret=regret,
-                       closed_form_cost=closed_row["cost"] if closed_row is not None else None, search_score=best["score"], candidates=len(rows),
+                       closed_form_cost=closed_row["cost"] if closed_row is not None else None, search_score=best["score"], candidates=len(rows) + outside_rules,
                        info={"ringing_mrad": ringing_mrad, "chatter_nm": chatter_nm, "wn_band": [low, high], "levels": len(levels), "admissible": len(admissible),
+                             "outside_rules": outside_rules,
+                             "ranked": [(row["gains"], row["cost"], row["wn"], row["score"]) for row in sorted(admissible, key=lambda row: row["cost"])],
                              "tuned_rejected": tuned_row["rejected"] if tuned_row is not None else None,
                              "closed_form_rejected": closed_row["rejected"] if closed_row is not None else None})  # fmt: skip
 
@@ -250,3 +279,74 @@ def fill_ideal(
                                                    "closed_form_cost": result.closed_form_cost, "candidates": result.candidates,
                                                    "closed_form": None if closed_gains is None else {"kp": closed_gains.kp, "kd": closed_gains.kd}})  # fmt: skip
     tuning.ideal = {**(tuning.ideal or {}), name: result}
+
+
+ARM_IDEAL_ROUNDS = 10
+ARM_IDEAL_STEP = 0.95  # a joint the coordinated check blames steps to its cheapest admissible candidate at least this much softer in wn
+
+
+def step_down(ranked: Mapping[str, Sequence[tuple]], assess: Callable[[dict[str, Gains]], tuple[Sequence[str], Sequence[str], Any]], *,
+              rounds: int = ARM_IDEAL_ROUNDS) -> tuple[dict[str, int], list[tuple[dict[str, int], list[str], Any]], bool]:  # fmt: skip
+    """Each joint starts at its cheapest admissible candidate (``ranked``: (gains, cost, wn, ...) cheapest first); ``assess(choice)`` returns
+    (joints to soften, joints that offend, evidence). Each blamed joint steps to its cheapest candidate at least ARM_IDEAL_STEP softer in
+    wn, until nothing offends, nothing can step, or ``rounds`` run out. Returns (index per joint, history, resolved)."""
+
+    index = {name: 0 for name in ranked}
+    history: list[tuple[dict[str, int], list[str], Any]] = []
+    for _ in range(rounds):
+        soften, offenders, evidence = assess({name: ranked[name][index[name]][0] for name in ranked})
+        history.append((dict(index), list(offenders), evidence))
+        if not offenders:
+            return index, history, True
+        moved = False
+        for name in soften:
+            current = ranked[name][index[name]][2]
+            softer = next((position for position, entry in enumerate(ranked[name]) if entry[2] <= current * ARM_IDEAL_STEP), None)
+            if softer is not None:
+                index[name], moved = softer, True
+        if not moved:
+            break
+    return index, history, False
+
+
+def coordinated_ideals(tuning: Tuning, arm_plant: Any, baseline: Mapping[str, Controller], tape_sets: Sequence[Mapping[str, Tape]], objective: Objective,
+                       objectives: Mapping[str, Objective], feedforwards: Mapping[str, Feedforward], before_traces: Mapping[str, list[Trace]],
+                       log: Callable[[str], None] = _quiet) -> None:  # fmt: skip
+    """Contract amendment 1: an arm joint's ideal also passes the coordinated check ``tune_arm`` applies (``arm.CoordinatedCheck``, every
+    joint moving together on the same tape sets against the same as-found arm, with the oracle's own ringing and chatter limits and no
+    deploy ceiling), so a back-off the arm forces is not counted as regret. Every joint's per-joint ideal plays at once; each joint the
+    check blames steps down its own admissible list (``step_down``) until the combination passes. Each ideal then becomes the chosen
+    candidate, ``info["arm_check"]`` says how it went. If no combination passes, the least-offending one tried is kept and says so."""
+
+    from .arm import CoordinatedCheck, _scores
+
+    ideals = tuning.ideal or {}
+    names = list(ideals)
+    thresholds = {name: {"ringing_threshold_mrad": ideal.info["ringing_mrad"], "chatter_limit_nm": ideal.info["chatter_nm"], "wn_max": None}
+                  for name, ideal in ideals.items()}  # fmt: skip
+    check = CoordinatedCheck(arm_plant, baseline, tape_sets, objective, objectives, thresholds, {}, names, before_traces=before_traces)
+    ranked = {name: list(ideal.info.get("ranked") or [(ideal.search, ideal.search_cost, gainlib.bandwidth_of(ideal.search, true_model(arm_plant.joint(name)))[0],
+                                                         ideal.search_score)]) for name, ideal in ideals.items()}  # fmt: skip
+
+    def assess(choice: dict[str, Gains]):
+        combination = {name: Controller(gains, feedforwards[name], label="ideal") for name, gains in choice.items()}
+        runs = check.run_all(combination)
+        scores = _scores(runs)
+        offenders = [name for name in names if check.offends(name, scores, combination, runs)]
+        return check.blamed(offenders, combination), offenders, None
+
+    index, history, resolved = step_down(ranked, assess)
+    if not resolved:
+        index = min(history, key=lambda item: (len(item[1]), sum(ranked[name][item[0][name]][1] for name in names)))[0]
+    offenders_at_end = next(item[1] for item in history if item[0] == index)
+    log(f"  oracle: the coordinated check {'passed' if resolved else 'never passed'} after {len(history)} round(s)"
+        + ("" if resolved else f"; kept the least-offending combination (offending: {', '.join(offenders_at_end)})"))
+    for name, ideal in ideals.items():
+        gains, search_cost, wn, search_score = ranked[name][index[name]][:4]
+        regret = ideal.tuned_cost / search_cost - 1.0 if search_cost > 0 and math.isfinite(ideal.tuned_cost) else math.nan
+        info = dict(ideal.info) | {"arm_check": {"resolved": resolved, "rounds": len(history), "stepped": index[name], "offending": name in offenders_at_end,
+                                                 "per_joint_search": {"kp": ideal.search.kp, "kd": ideal.search.kd, "cost": ideal.search_cost}}}  # fmt: skip
+        ideals[name] = replace(ideal, search=gains, search_cost=search_cost, search_score=search_score, regret=regret, info=info)
+        tuning.log.record("ideal", name, "arm check", f"ideal after the coordinated check: kp {gains.kp:.4g} kd {gains.kd:.4g}; regret {regret:.3g}", gains=gains,
+                          data={"search_cost": search_cost, "regret": regret, "stepped": index[name], "resolved": resolved})  # fmt: skip
+    tuning.ideal = ideals

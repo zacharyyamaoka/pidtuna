@@ -17,7 +17,7 @@ velocity filter, control rate). From those:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -78,11 +78,15 @@ def candidate(model: PlantModel, loop: LoopModel, wn: float, zeta: float) -> Gai
     return gains
 
 
-def limits(model: PlantModel, loop: LoopModel, gains: Gains, *, margin: float) -> dict[str, bool]:
+def limits(model: PlantModel, loop: LoopModel, gains: Gains, *, margin: float, min_damping: float | None = None) -> dict[str, bool]:
+    """Every analytic bound, pass or fail, for ``gains`` on this joint and loop. ``min_damping``: the damping floor (default the loop's;
+    under an objective, the floor of its ``damping_band``)."""
+
     wn, zeta = bandwidth_of(gains, model)
+    floor = loop.min_damping if min_damping is None else min_damping
     return {
         "gain margin": gain_margin(model.inertia_kg_m2, model.viscous_nm_s_rad, gains, loop, model.stiffness_nm_rad) >= margin,
-        "damping": zeta >= loop.min_damping - 1e-9,
+        "damping": zeta >= floor - 1e-9,
         "quantization": not (loop.position_quantum_rad > 0 and math.isfinite(loop.torque_cap_nm))
         or gains.kp * loop.position_quantum_rad <= loop.quantum_fraction * loop.torque_cap_nm,
         "structural mode": not loop.structural_hz or wn <= 2 * math.pi * loop.structural_hz / 3.0,
@@ -121,6 +125,9 @@ def analytic_controller(model: PlantModel, loop: LoopModel, objective: Objective
     """
 
     objective = objective or Objective()
+    # WHY the objective's band floor (contract amendment 1): when the kd budget runs out damping falls - but never below what the caller
+    # set ahead of time, the same floor the tuner's sweep and the oracle hold
+    loop = replace(loop, min_damping=max(loop.min_damping, objective.damping_band[0]))
     wn, binding = max_bandwidth(model, loop, zeta=objective.damping_ratio, margin=objective.gain_margin)
     if wn_cap is not None and wn_cap < wn:
         wn, binding = wn_cap, "the cap"
@@ -132,14 +139,17 @@ def analytic_controller(model: PlantModel, loop: LoopModel, objective: Objective
 
 
 def loop_of_truth(truth: Any, torque_cap_nm: float, *, travel: float = 0.0, structural_hz: float = 0.0) -> LoopModel:
-    """A ServoSim truth's configured loop: delay, current loop, filter, rate, and the sensor noise a standstill second would show
-    (white noise plus the filtered backward difference of a one-count quantized position). That noise reads the hidden TRUTH, so an
-    analytic start replaces it with what the description states (examples/robots.py ``configured_loop``); the rest is the board's configuration."""
+    """A ServoSim truth's loop: delay, current loop, filter, rate, the encoder's count and the velocity noise the sim adds. That noise
+    reads the hidden TRUTH, so an analytic start replaces it with what the description states (morphologies ``configured_loop``); the
+    rest is the board's configuration.
+
+    WHY the sim's own noise, not a quantization worst case (contract amendment 1): the filtered backward difference of a count that
+    flips every tick is 0.042 rad/s on the lever, but a held joint sits still between counts and the sim adds 0.003 rad/s - the chatter
+    gate saw the second, and the closed form capped kd at a fourteenth of what the gate allowed. The count itself stays a bound of its
+    own (``position_quantum_rad``: kp x one count inside 1 % of the cap)."""
 
     quantum = ((1.0 if getattr(truth, "linear", False) else 2 * math.pi) / truth.encoder_counts_per_output_rev) if truth.encoder_counts_per_output_rev else 0.0
-    alpha = 1.0 - math.exp(-2 * math.pi * truth.velocity_filter_hz / truth.loop_hz)
-    quantization_noise = 0.5 * quantum * truth.loop_hz * math.sqrt(alpha / (2.0 - alpha))
     return LoopModel(delay_s=truth.measurement_delay_s, torque_bandwidth_hz=truth.torque_bandwidth_hz, velocity_filter_hz=truth.velocity_filter_hz,
-                     loop_hz=truth.loop_hz, velocity_noise_rad_s=math.hypot(truth.velocity_noise_rad_s, quantization_noise),
-                     position_quantum_rad=quantum, torque_cap_nm=torque_cap_nm, travel=travel, structural_hz=structural_hz)
+                     loop_hz=truth.loop_hz, velocity_noise_rad_s=truth.velocity_noise_rad_s, position_quantum_rad=quantum, torque_cap_nm=torque_cap_nm,
+                     travel=travel, structural_hz=structural_hz)
 

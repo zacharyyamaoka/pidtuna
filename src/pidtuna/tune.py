@@ -54,8 +54,6 @@ STOP_FLOOR_MRAD = 0.05
 # quiet holds - a buzz you would hear, possibly a gearbox resonance starting; on hardware that is treated as a limit, not noise
 CHATTER_GROWTH = 2.0
 TRACKING_FLOOR_MRAD = 0.05
-# WHY 0.5: the analytic stage's floor (``LoopModel.min_damping``) - once kd is held to the noise budget, damping may fall to this, no lower
-MIN_DAMPING = 0.5
 # the refine bisects a gap between an admissible level and the rejected level above it until the two are this close (1.12x in wn: 1.25x in kp)
 BRACKET_MIN_RATIO = 1.12
 BRACKET_STEPS = 5
@@ -114,6 +112,13 @@ def cost(candidate: Score, reference: Score, objective: Objective) -> float:
     stop_floor = max(value for value in (reference.stop_p90_mrad, 0.1 * (objective.stop_allocation_mrad or 0.0), STOP_FLOOR_MRAD) if math.isfinite(value))
     tracking_floor = max(value for value in (reference.tracking_rms_mrad, TRACKING_FLOOR_MRAD) if math.isfinite(value))
     return objective.stop_weight * candidate.stop_p90_mrad / stop_floor + objective.tracking_weight * candidate.tracking_rms_mrad / tracking_floor
+
+
+def refine_zetas(objective: Objective) -> list[float]:
+    """The damping ratios the refine grid tries: the objective's own and the two ends of its ``damping_band`` (the oracle admits the same band)."""
+
+    low, high = objective.damping_band
+    return sorted({low, objective.damping_ratio, high})
 
 
 def cheapest(rows: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
@@ -189,11 +194,14 @@ def sweep(
     sweep walks DOWN instead, so a joint delivered with oscillating factory gains is also handled.
 
     A rung that stops on chatter alone, grown like kd (``chatter_is_noise``), caps kd at the last quiet rung's (``limits["kd_cap"]``) and
-    the climb goes on with kd held there until a rung rings, the guard, or damping would fall below MIN_DAMPING (``limits["wn_damping"]``,
+    the climb goes on with kd held there until a rung rings, the guard, or damping would fall below the objective's band (``limits["wn_damping"]``,
     the last rung above it). The capped rung replays at once; the chatter row stays, marked ``superseded``.
     """
 
     zeta = objective.damping_ratio
+    # WHY the band's floor (contract amendment 1): with kd held at the noise budget damping falls as kp rises, and the caller set the
+    # damping it accepts ahead of time - the climb stops where it would leave the band, as the analytic stage's and the oracle's do
+    min_damping = objective.damping_band[0]
     ff = feedforward if feedforward is not None else Feedforward(linear=servo.linear)
     step_tape = tapes.within_torque(tapes.steps(servo), servo, model)
     ceiling, floor = gainlib.wn_ceiling(model, servo), gainlib.wn_floor(model, servo)
@@ -231,10 +239,10 @@ def sweep(
         return row
 
     def damped_until() -> float:
-        """With kd held, the wn at which damping reaches MIN_DAMPING (inf before kd is capped)."""
+        """With kd held, the wn at which damping reaches the band's floor (inf before kd is capped)."""
 
         cap = limits["kd_cap"]
-        return math.inf if cap is None else (cap + model.viscous_nm_s_rad) / (2.0 * MIN_DAMPING * model.inertia_kg_m2)
+        return math.inf if cap is None else (cap + model.viscous_nm_s_rad) / (2.0 * min_damping * model.inertia_kg_m2)
 
     wn = min(max(wn_start, floor), ceiling)
     if rung(wn)["rings"]:
@@ -248,14 +256,14 @@ def sweep(
             return rows, None, "reached the gain guard without ringing", limits
         if wn >= damped_until() * (1 - 1e-9):
             limits["wn_damping"] = wn
-            return rows, None, f"kd held at the noise budget: damping would fall below {MIN_DAMPING}", limits
+            return rows, None, f"kd held at the noise budget: damping would fall below {min_damping}", limits
         wn = min(wn * SWEEP_STEP, ceiling, damped_until())
         row = rung(wn)
         for _ in range(KD_CAP_TRIES):
             if not (row["rings"] and chatter_is_noise(rows)):
                 break
             # WHY: chatter that grew like kd is the kd x velocity-noise budget running out - a limit on DAMPING, not on bandwidth (the
-            # analytic stage's rule: kd held to the noise budget, damping falls, never below MIN_DAMPING). On the simulated conveyor and XY
+            # analytic stage's rule: kd held to the noise budget, damping falls, never below the band). On the simulated conveyor and XY
             # table the best admissible gains sat one rung past this one, at the same kp with less kd; stopping here capped kp there.
             # First the last quiet rung's kd; if kp's own share of the noise still pushes the replay over, kd comes down by the excess
             first = limits["kd_cap"] is None
@@ -264,7 +272,7 @@ def sweep(
             log(f"  chatter grew like kd: hold kd at {limits['kd_cap']:.4g}{' (the last quiet rung' + chr(39) + 's)' if first else ''} and keep raising kp")
             if wn > damped_until() * (1 + 1e-9):
                 limits["wn_damping"] = max((other["wn"] for other in rows if not other["rings"]), default=wn)
-                return rows, None, f"kd held at the noise budget: damping would fall below {MIN_DAMPING}", limits
+                return rows, None, f"kd held at the noise budget: damping would fall below {min_damping}", limits
             row = rung(wn)
         if row["rings"]:
             return rows, wn, "first ringing rung" + (" with kd held at the noise budget" if limits["kd_cap"] is not None else ""), limits
@@ -421,8 +429,13 @@ def tune(
     log(f"  state/torque delay {1e3 * delay:.2f} ms ({delay_how})")
     record.record("identify", name, "delay", f"state/torque delay {1e3 * delay:.2f} ms ({delay_how})", tapes=(chirp,),
                   data={"delay_ms": 1e3 * delay, "how": delay_how, "kd_scales": [soft_kd, stiff_kd]}, traces=(soft, stiff))  # fmt: skip
+    # WHY a spring term where the description states a spring on a linear axis (contract amendment 1): without it the chirp read a 1000 N/m
+    # return spring as negative inertia (J 1.30 kg against 2.5) and every wn mapped to the wrong kp. A rotary joint's gravity about its
+    # rest pose is already its sin/cos columns
+    spring = ({"spring": True, "spring_origin": servo.envelope.origin_rad or 0.0}
+              if servo.linear and servo.priors is not None and servo.priors.stiffness_nm_rad > 0 else {})  # fmt: skip
     # the two probes measure delta only: at full kp they carry the fast-loop bias the softer re-identification below avoids
-    model = identify(ident_traces, priors=servo.priors, sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear)
+    model = identify(ident_traces, priors=servo.priors, sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear, **spring)
 
     def model_event(label: str) -> None:
         log(f"  J {model.inertia_kg_m2:.4g} kg.m2  b {model.viscous_nm_s_rad:.3g}  tau_c {model.coulomb_nm:.3g} N.m  gravity {model.gravity_nm:.3g} N.m  "
@@ -443,7 +456,7 @@ def tune(
         at_seed = Controller(seed, ff, label="identification at the analytic seed")
         ident_traces = run_many(plant, [(tape, at_seed) for tape in ident_tapes])
         record.record("identify", name, "run", at_seed.label, gains=seed, tapes=ident_tapes, traces=ident_traces)
-        model = identify(ident_traces, priors=servo.priors, sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear)
+        model = identify(ident_traces, priors=servo.priors, sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear, **spring)
         model = replace(model, source=f"{model.source}, at the analytic seed's gains")
         ident_gains = seed
         model_event("identified at the analytic seed's gains")
@@ -462,7 +475,7 @@ def tune(
         probe = Controller(probe_gains, ff, label=f"identification probe x{probe_scale:.2f}")
         softer_traces = run_many(plant, [(tape, probe) for tape in ident_tapes])
         record.record("identify", name, "run", probe.label, gains=probe_gains, tapes=ident_tapes, traces=softer_traces)
-        softer = identify(softer_traces, priors=servo.priors, sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear)
+        softer = identify(softer_traces, priors=servo.priors, sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear, **spring)
         if softer.source.startswith("prior") and not model.source.startswith("prior"):
             note(f"A softer identification probe (x{probe_scale:.2f}) did not move the joint; J comes from wn.dt above {MAX_IDENT_WN_DT} and may read high.")
             break
@@ -510,7 +523,7 @@ def tune(
                   data={"wn_onset": wn_onset, "wn_quiet": wn_quiet, "wn_max": wn_max, "wn_ceiling": ceiling, "noise_only": noise_only, "why": sweep_stop,
                         "kd_cap": kd_cap})  # fmt: skip
     if kd_cap is not None:
-        note(f"Torque chatter grew like kd: kd held at {kd_cap:.4g} (the noise budget) while kp kept rising; damping falls there, never below {MIN_DAMPING}.")
+        note(f"Torque chatter grew like kd: kd held at {kd_cap:.4g} (the noise budget) while kp kept rising; damping falls there, never below {objective.damping_band[0]}.")
     if noise_only:
         note(f"The sweep stopped on torque chatter (the kd buzz), not ringing: gains capped at the last quiet rung, wn {wn_quiet:.3g} rad/s.")
     if wn_onset is None:
@@ -558,7 +571,7 @@ def tune(
     log(f"{name}: (wn, zeta) grid under the held feed-forward")
     floor = gainlib.wn_floor(model, servo)
     levels = sorted({round(min(max(level, floor), wn_max), 6) for level in (wn_found, 0.6 * wn_max, 0.8 * wn_max, wn_max) + ((wn_seed,) if wn_seed else ())})
-    zetas = sorted({round(objective.damping_ratio - 0.15, 3), objective.damping_ratio, round(objective.damping_ratio + 0.2, 3)})
+    zetas = refine_zetas(objective)
     def at(wn: float, zeta: float) -> tuple[Gains, float]:
         """Guarded closed-form gains at (wn, zeta), kd held under the sweep's noise budget when it found one."""
 
