@@ -82,3 +82,30 @@ def test_an_arm_box_adds_only_what_the_robot_model_does_not_feed(name):
             assert feedforward.inertia_kg_m2 == 0 and feedforward.gravity_sin_nm == 0 and feedforward.gravity_cos_nm == 0
         else:  # a closed chain: the box carries all four, from the description
             assert feedforward.inertia_kg_m2 == pytest.approx(morphology.described[servo.name].inertia_kg_m2)
+
+
+def test_the_gallery_grades_exactly_as_the_acceptance_test_does(monkeypatch):
+    """examples/robots.py's table mirrors the ruler: regret <= 0.15 on every joint, and on a one-joint plant kp and kd each within 20 % of
+    the closed form (pytest.approx's rel: |got - want| <= 0.2 |want|)."""
+
+    import importlib.util
+    from pathlib import Path
+
+    from pidtuna.types import Gains, IdealResult, Tuning
+    from pidtuna.log import TuningLog
+
+    spec = importlib.util.spec_from_file_location("pid_examples", Path(__file__).resolve().parents[1] / "examples" / "robots.py")
+    examples = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(examples)
+    monkeypatch.setattr(examples, "closed_form_box", lambda *args, **kwargs: None)  # no sims here: the box is evidence, not the verdict
+    lever = case("lever", description_seed=0)
+    closed = closed_form_ideal(lever.plant, lever.servo, lever.objective)[0]
+
+    def graded(kp_scale: float, kd_scale: float, regret: float) -> bool:
+        ideal = IdealResult(closed_form=closed, search=closed, search_cost=1.0, tuned_cost=1.0 + regret, regret=regret, closed_form_cost=1.0)
+        tuning = Tuning(gains={"lever": Gains(closed.kp * kp_scale, closed.kd * kd_scale)}, before={}, after={}, ideal={"lever": ideal}, log=TuningLog())
+        return examples.grade(lever, tuning)["pass"]
+
+    assert graded(1.19, 0.81, 0.149)
+    assert not graded(1.0, 1.0, 0.151)
+    assert not graded(1.21, 1.0, 0.0) and not graded(1.0, 0.79, 0.0)
