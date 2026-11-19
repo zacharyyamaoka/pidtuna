@@ -448,3 +448,20 @@ def test_a_described_spring_is_identified_with_the_joint():
     model = result.models["mass_spring"]
     assert model.inertia_kg_m2 == pytest.approx(spring.plant.truth.inertia_kg_m2, rel=0.2), model
     assert model.stiffness_nm_rad == pytest.approx(spring.plant.truth.spring_nm_rad, rel=0.2), model
+
+
+def test_the_tune_holds_the_linear_range_bound_it_can_read_off_its_own_model():
+    """Contract amendment 1 admits only gains inside every analytic bound; the linear-range bound (kp x 1 % of travel inside the cap
+    left after the load) needs nothing but the identified load and the servo's cap and travel, so the tuner holds it too. The linear
+    actuator's second description delivered kp 2.04e5 N/m, 1.4x past it, saturating 2.8 % of its held-out rows."""
+
+    from pidtuna.analytic import LoopModel, linear_range_kp
+    from pidtuna.plants.morphologies import case
+
+    spring = case("mass_spring", description_seed=1)
+    result = tune(spring.servo, spring.plant, spring.objective, feedforward=spring.feedforward, seed=spring.seed, oracle=False)
+    model, servo = result.models["mass_spring"], spring.servo
+    cap = min(servo.envelope.max_torque_nm, servo.torque_limit_nm)
+    ceiling = linear_range_kp(model, LoopModel(torque_cap_nm=cap, travel=servo.envelope.travel_rad, gravity_load_nm=model.gravity_cos_nm))
+    assert result.gains["mass_spring"].kp <= ceiling * (1 + 1e-6), (result.gains, ceiling, result.notes)
+    assert result.verdicts["mass_spring"]["kp_linear_range"] == pytest.approx(ceiling)

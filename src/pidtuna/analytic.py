@@ -78,6 +78,19 @@ def candidate(model: PlantModel, loop: LoopModel, wn: float, zeta: float) -> Gai
     return gains
 
 
+def linear_range_kp(model: PlantModel, loop: LoopModel) -> float:
+    """The largest kp whose push against an error of ``linear_range`` x travel stays inside the cap left after the load (gravity at the
+    working point, Coulomb friction) - inf when the loop states no travel or cap.
+
+    WHY the headroom, not the cap (the simulated lever): a joint holding 4 N.m of gravity under a ~5 N.m cap has ~1 N.m left for
+    feedback; against the whole cap the analytic point asked 47x the board's kp and saturated 14 % of the rows."""
+
+    if not (loop.travel and math.isfinite(loop.torque_cap_nm)):
+        return math.inf
+    load = model.gravity_nm if loop.gravity_load_nm is None else abs(loop.gravity_load_nm)
+    return (loop.torque_cap_nm - load - model.coulomb_nm) / (loop.linear_range * loop.travel)
+
+
 def limits(model: PlantModel, loop: LoopModel, gains: Gains, *, margin: float, min_damping: float | None = None) -> dict[str, bool]:
     """Every analytic bound, pass or fail, for ``gains`` on this joint and loop. ``min_damping``: the damping floor (default the loop's;
     under an objective, the floor of its ``damping_band``)."""
@@ -90,10 +103,7 @@ def limits(model: PlantModel, loop: LoopModel, gains: Gains, *, margin: float, m
         "quantization": not (loop.position_quantum_rad > 0 and math.isfinite(loop.torque_cap_nm))
         or gains.kp * loop.position_quantum_rad <= loop.quantum_fraction * loop.torque_cap_nm,
         "structural mode": not loop.structural_hz or wn <= 2 * math.pi * loop.structural_hz / 3.0,
-        # WHY the headroom, not the cap (the simulated lever): a joint holding 4 N.m of gravity under a ~5 N.m cap has ~1 N.m
-        # left for feedback; against the whole cap the analytic point asked 47x the board's kp and saturated 14 % of the rows
-        "linear range": not (loop.travel and math.isfinite(loop.torque_cap_nm))
-        or gains.kp * loop.linear_range * loop.travel <= loop.torque_cap_nm - (model.gravity_nm if loop.gravity_load_nm is None else abs(loop.gravity_load_nm)) - model.coulomb_nm,
+        "linear range": gains.kp <= linear_range_kp(model, loop),
     }
 
 

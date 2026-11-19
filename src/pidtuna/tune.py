@@ -33,6 +33,7 @@ from typing import Any
 
 from . import gains as gainlib
 from . import tapes
+from .analytic import LoopModel, linear_range_kp
 from .identify import calibrate_delay, identify
 from .log import Observer, TuningLog
 from .plant import run_many
@@ -518,6 +519,16 @@ def tune(
     # an approach to instability; the last quiet rung is itself the limit, and halving kp below it threw away the as-found gains
     noise_only = bool(wn_onset) and chatter_is_noise(sweep_rows)
     wn_max = min(wn_quiet / (1.0 if noise_only else math.sqrt(objective.gain_margin)), ceiling) if wn_onset else min(sweep_limits["wn_damping"] or ceiling, ceiling)
+    # WHY the linear-range bound here too (contract amendment 1: the ideal obeys every analytic bound, so must the pick): it needs only the
+    # identified load and the servo's cap and travel. The linear actuator's sweep met no ringing up to its guard and delivered kp 2.04e5 N/m,
+    # 1.4x past where a 1 %-of-travel error saturates, and 2.8 % of its held-out rows did
+    origin = servo.envelope.origin_rad or 0.0
+    load = model.gravity_cos_nm if model.linear else model.gravity_sin_nm * math.sin(origin) + model.gravity_cos_nm * math.cos(origin)
+    kp_linear = linear_range_kp(model, LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load))
+    wn_linear = gainlib.bandwidth_of(Gains(kp_linear, 0.0), model)[0] if 0 < kp_linear < math.inf else math.inf
+    if wn_linear < wn_max:
+        wn_max = wn_linear
+        sweep_stop += f"; the linear range binds first (kp {kp_linear:.4g})"
     log(f"  {sweep_stop}; deploy wn <= {wn_max:.3g} rad/s")
     record.record("sweep", name, "limit", f"{sweep_stop}; deploy wn <= {wn_max:.3g} rad/s",
                   data={"wn_onset": wn_onset, "wn_quiet": wn_quiet, "wn_max": wn_max, "wn_ceiling": ceiling, "noise_only": noise_only, "why": sweep_stop,
@@ -709,6 +720,7 @@ def tune(
         wn_onset=wn_onset,
         wn_max=wn_max,
         kd_ceiling=kd_cap,
+        kp_linear_range=kp_linear,
         sweep_stop=sweep_stop,
         torque_delay_ms=1e3 * delay,
         delay_calibration=delay_how,
