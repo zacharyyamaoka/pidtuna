@@ -58,6 +58,7 @@ TRACKING_FLOOR_MRAD = 0.05
 # the refine bisects a gap between an admissible level and the rejected level above it until the two are this close (1.12x in wn: 1.25x in kp)
 BRACKET_MIN_RATIO = 1.12
 BRACKET_STEPS = 5
+STATED_ZETA_TOLERANCE = 0.02  # a candidate this close to the objective's damping ratio is "at the stated ratio"
 RUNNER_UP_STEP = 1.1  # each of verify's runners-up sits at least this much softer in wn than the one before (the pick first)
 RUNNERS_UP = 2
 KD_CAP_TRIES = 3  # a chatter-only rung may hold kd (then lower it by the excess) this many times before the climb stops there
@@ -600,6 +601,18 @@ def tune(
             if all(gains != controller.gains for controller in grid):
                 grid.append(Controller(gains, ff, label=f"wn {wn:.3g} zeta {zeta_effective:.2f}"))
     reachable = max((gainlib.bandwidth_of(controller.gains, model)[1] for controller in grid), default=0.0)
+    band_low, band_high = objective.damping_band
+
+    def outside_band(controller: Controller) -> list[str]:
+        """WHY (the linear actuator's second description): its analytic start, from a description saying 1.75x the inertia, carried
+        1.32x the kd its bandwidth needs - zeta 1.05 on the joint as identified, outside the band the caller set - and came back as the
+        incumbent. A final outside the band is refused like one that rings; as found is exempt, and so is a guard whose kd cannot reach
+        the band at all (that tune already says kd is the bottleneck)."""
+
+        if (controller.gains.kp, controller.gains.kd) == (baseline.gains.kp, baseline.gains.kd) or reachable < band_low - 1e-3:
+            return []
+        zeta = gainlib.bandwidth_of(controller.gains, model)[1]
+        return [] if band_low - 1e-3 <= zeta <= band_high + 1e-3 else [f"damping {zeta:.2f} outside the objective's band {band_low:g}-{band_high:g}"]
     if clipped and reachable < objective.damping_ratio - 1e-3:
         note(f"kd guard limits damping: at most zeta {reachable:.2f} within "
              f"{servo.envelope.kd_range[1]:g}x the board's kd (as found zeta {zeta_found:.2f}). Writing a higher kd and re-running would let it reach {objective.damping_ratio}.")
@@ -621,6 +634,16 @@ def tune(
         bisect_gap(admissible, *gap)
 
     pick = best()
+    stated = objective.damping_ratio
+    if pick is not baseline_row and abs(pick["zeta"] - stated) > STATED_ZETA_TOLERANCE:
+        # WHY (the linear actuator): the band's top cost 1 % less than the stated zeta 0.8 at the same bandwidth and was picked - kd 27 %
+        # over the closed form. The caller set the damping ahead of time; leaving it takes the same >= min_improvement evidence as leaving
+        # the as-found gains or the analytic start
+        at_stated = cheapest([row for row in candidates if row["pass"] != "as found" and abs(row["zeta"] - stated) <= STATED_ZETA_TOLERANCE])
+        if at_stated is not None and pick["cost"] > (1.0 - objective.min_improvement) * at_stated["cost"]:
+            note(f"The best candidate (zeta {pick['zeta']:.2f}) was not {100 * objective.min_improvement:.0f} % better than the best at the stated zeta "
+                 f"{stated:g}: took that one ({at_stated['controller'].label}).")
+            pick = at_stated
     kept = pick is baseline_row or pick["controller"].gains == baseline.gains
     if not kept and pick["cost"] > (1.0 - objective.min_improvement) * baseline_row["cost"]:
         note(f"Best candidate ({pick['controller'].label}) improved the cost by < {100 * objective.min_improvement:.0f} %: kept the as-found gains.")
@@ -668,7 +691,7 @@ def tune(
     # alone (14 mrad ringing against a 2 mrad limit) - and an aborted, saturated one too; and the deploy ceiling likewise
     passing, refused = [], []
     for controller, (result, traces) in zip(finals, played[1:]):
-        reasons = rejections(result, before, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm) + above_ceiling(controller)
+        reasons = rejections(result, before, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm) + above_ceiling(controller) + outside_band(controller)
         final_cost = cost(result, before, objective)
         record.record("verify", name, "final", controller.label, gains=controller.gains, tapes=held_out, score=result,
                       gates={"rejected": reasons, "beats_as_found": final_cost <= gate}, data={"cost": final_cost}, traces=traces)  # fmt: skip

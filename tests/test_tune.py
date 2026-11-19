@@ -288,6 +288,8 @@ def test_a_pick_refused_on_held_out_falls_back_to_the_next_softer_candidate():
     too, so a pick at a gate's edge falls back one step, not all the way."""
 
     servo, truth = demo_joint("lever", gain_scale_range=(0.5, 6.0))
+    # kd may go further than kp, so every candidate can reach the objective's damping band (a runner-up outside it is refused)
+    servo = replace(servo, envelope=replace(servo.envelope, kd_scale_range=(0.5, 40.0)))
     plant = _SaturatesTheHeldOutPick(ServoSim(servo, truth))
     result = tune(servo, plant, Objective(repeats=1), feedforward=None, oracle=False)
     gains = result.gains[servo.name]
@@ -298,12 +300,19 @@ def test_a_pick_refused_on_held_out_falls_back_to_the_next_softer_candidate():
     assert any(label.startswith("runner-up") for label in finals) and finals["tuned"].gates["rejected"]
     assert result.after[servo.name].saturation <= Objective().max_saturation
 
-    # the second linear-actuator description: the runner-up (zeta 1.0, more kd) saturated on held-out too, and the start 2.3x softer came back
+    # the second linear-actuator description: the runner-up (zeta 1.0, more kd) saturated on held-out too, and the start 2.3x softer came
+    # back. Verify holds RUNNERS_UP of them, each softer than the last; whatever comes back is never a final that was refused
+    from pidtuna.tune import RUNNERS_UP
+
+    assert RUNNERS_UP >= 2
     twice = _SaturatesTheHeldOutPick(ServoSim(servo, truth), labels=("tuned", "runner-up ("))
     result = tune(servo, twice, Objective(repeats=1), feedforward=None, oracle=False)
     finals = {event.label: event for event in result.log.find(stage="verify", kind="final")}
+    refused = {event.gains for event in finals.values() if event.gates["rejected"]}
+    assert result.gains[servo.name] not in refused, (list(finals), result.notes)
     second = [label for label in finals if label.startswith("runner-up 2")]
-    assert second and result.gains[servo.name] == finals[second[0]].gains, (list(finals), result.notes)
+    if second and not finals[second[0]].gates["rejected"]:
+        assert result.gains[servo.name] == finals[second[0]].gains, (list(finals), result.notes)
 
 
 class _PassesOnlyBetweenTheGridLevels:
@@ -465,3 +474,36 @@ def test_the_tune_holds_the_linear_range_bound_it_can_read_off_its_own_model():
     ceiling = linear_range_kp(model, LoopModel(torque_cap_nm=cap, travel=servo.envelope.travel_rad, gravity_load_nm=model.gravity_cos_nm))
     assert result.gains["mass_spring"].kp <= ceiling * (1 + 1e-6), (result.gains, ceiling, result.notes)
     assert result.verdicts["mass_spring"]["kp_linear_range"] == pytest.approx(ceiling)
+
+
+def _zeta_on(gains, model):
+    from pidtuna import gains as gainlib
+
+    return gainlib.bandwidth_of(gains, model)[1]
+
+
+def test_the_pick_keeps_the_stated_damping_unless_another_is_clearly_better():
+    """The caller sets the damping ratio ahead of time; the refine's band is room to move, not a menu picked by noise. On the linear
+    actuator the band's top (zeta 1.0) cost 1 % less than the stated 0.8 at the same bandwidth and was picked - kd 27 % over the closed
+    form. Leaving the stated ratio takes the same >= min_improvement evidence as leaving the as-found gains or the analytic start."""
+
+    from pidtuna.plants.morphologies import case
+
+    spring = case("mass_spring", description_seed=0)
+    result = tune(spring.servo, spring.plant, spring.objective, feedforward=spring.feedforward, seed=spring.seed, oracle=False)
+    zeta = _zeta_on(result.gains["mass_spring"], result.models["mass_spring"])
+    assert zeta == pytest.approx(spring.objective.damping_ratio, abs=0.05), (zeta, result.gains, result.notes)
+
+
+def test_no_final_outside_the_objectives_damping_band_is_delivered():
+    """The analytic start of a description that says 1.75x the inertia carries 1.32x the kd its bandwidth needs: zeta 1.05 on the joint
+    as identified, outside the band the caller set (0.65-1.0). It came back as the incumbent all the same; a final outside the band
+    is refused like one that rings."""
+
+    from pidtuna.plants.morphologies import case
+
+    spring = case("mass_spring", description_seed=1)
+    result = tune(spring.servo, spring.plant, spring.objective, feedforward=spring.feedforward, seed=spring.seed, oracle=False)
+    low, high = spring.objective.damping_band
+    zeta = _zeta_on(result.gains["mass_spring"], result.models["mass_spring"])
+    assert low - 1e-6 <= zeta <= high + 1e-6, (zeta, result.gains, result.notes)

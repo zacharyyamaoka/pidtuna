@@ -121,9 +121,18 @@ def test_the_analytic_start_stays_unless_the_search_beats_it_by_the_min_improvem
     tuned = result.gains[servo.name]
     held = [tape_math.within_torque(tape, servo, result.models[servo.name]) for tape in tape_math.evaluation(servo, seed=1)]
     (before, _), (start, _), (after, _) = evaluate(plant, [Controller(gains, feedforward) for gains in (servo.gains, seed, tuned)], held, goal.repeats)
-    assert cost(after, before, goal) <= cost(start, before, goal) * (1.0 + 1e-9)  # never below where it started
-    if tuned != seed:
-        assert cost(after, before, goal) <= (1.0 - goal.min_improvement) * cost(start, before, goal), result.notes
+    from pidtuna import gains as gainlib
+
+    low, high = goal.damping_band
+    model = result.models[servo.name]
+    if low - 1e-3 <= gainlib.bandwidth_of(seed, model)[1] <= high + 1e-3:
+        assert cost(after, before, goal) <= cost(start, before, goal) * (1.0 + 1e-9)  # never below where it started
+        if tuned != seed:
+            assert cost(after, before, goal) <= (1.0 - goal.min_improvement) * cost(start, before, goal), result.notes
+    else:
+        # contract amendment 1: a start outside the objective's damping band is not an incumbent to fall back on - what comes back
+        # obeys the band, even at a cost the out-of-band start beat
+        assert tuned != seed and low - 1e-3 <= gainlib.bandwidth_of(tuned, model)[1] <= high + 1e-3, result.notes
 
 
 def test_the_analytic_start_reads_the_description_not_the_hidden_truth():
