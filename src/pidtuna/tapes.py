@@ -148,11 +148,12 @@ def identification(servo: Servo) -> list[Tape]:
     for fraction in (0.2, 0.4, 0.7, 1.0):
         for target in (travel, -travel):
             previous = legs[-1][0] if legs else 0.0
-            legs.append((round(target, 4), _move_s(target - previous, fraction * speed), 0.4))
+            target = round(target, 4)  # WHY round before timing: a move timed on the unrounded target can peak above the speed ceiling
+            legs.append((target, _move_s(target - previous, fraction * speed), 0.4))
     legs.append((0.0, _move_s(legs[-1][0], 0.5 * speed), 0.5))
     tapes.append(Tape("ident-sweeps", "waypoints", legs=tuple(legs), motion_class="ident"))
-    short = 0.3 * travel
-    fast = [(round(short if index % 2 == 0 else -short, 4), _move_s(short if index == 0 else 2 * short, envelope.max_speed_rad_s), 0.3) for index in range(10)]
+    short = round(0.3 * travel, 4)
+    fast = [(short if index % 2 == 0 else -short, _move_s(short if index == 0 else 2 * short, envelope.max_speed_rad_s), 0.3) for index in range(10)]
     tapes.append(Tape("ident-fast", "waypoints", legs=tuple(fast), motion_class="ident"))
     # WHY the chirp last: the runner plays a chirp around wherever the joint is (it has no origin); after the waypoint tapes,
     # which start with a move to the origin and end back on it, that is the origin
@@ -175,9 +176,11 @@ def steps(servo: Servo, *, count: int = 6) -> Tape:
     legs, level = [], 0.0
     for index in range(count):
         size = large if index in (0, count - 1) else sharp
-        target = size if index % 2 == 0 else -size
-        legs.append((round(target, 5), _move_s(target - level, envelope.max_speed_rad_s, floor_s=sharp_s), 0.8))
-        level = round(target, 5)
+        # WHY the move is timed from the ROUNDED target: timed first, a 2.7 mm step rounded up to 10 um peaked 0.04 % above the
+        # envelope's speed on a 40 mm axis, and the sim refused the sweep's rung
+        target = round(size if index % 2 == 0 else -size, 5)
+        legs.append((target, _move_s(target - level, envelope.max_speed_rad_s, floor_s=sharp_s), 0.8))
+        level = target
     legs.append((0.0, _move_s(level, envelope.max_speed_rad_s, floor_s=sharp_s), 0.5))
     return Tape("steps", "waypoints", legs=tuple(legs), motion_class="step")
 
@@ -201,23 +204,23 @@ def evaluation(servo: Servo, *, seed: int = 0, classes: Sequence[str] = MOTION_C
         previous = 0.0
         if motion_class == "pickplace":
             for _ in range(4):
-                target = rng.uniform(0.4, 0.95) * travel * rng.choice((-1, 1))
-                legs.append((round(target, 4), _move_s(target - previous, rng.uniform(0.6, 1.0) * speed), round(rng.uniform(0.6, 1.0), 2)))
+                target = round(rng.uniform(0.4, 0.95) * travel * rng.choice((-1, 1)), 4)
+                legs.append((target, _move_s(target - previous, rng.uniform(0.6, 1.0) * speed), round(rng.uniform(0.6, 1.0), 2)))
                 previous = target
         elif motion_class == "cycle":
-            out = rng.uniform(0.4, 0.8) * travel * rng.choice((-1, 1))
+            out = round(rng.uniform(0.4, 0.8) * travel * rng.choice((-1, 1)), 4)
             for _ in range(3):
-                legs.append((round(out, 4), _move_s(out, 0.8 * speed), 0.5))
+                legs.append((out, _move_s(out, 0.8 * speed), 0.5))
                 legs.append((0.0, _move_s(out, 0.8 * speed), 0.5))
         elif motion_class == "jog":
             for _ in range(6):
                 target = previous + rng.uniform(0.05, 0.15) * travel * rng.choice((-1, 1))
-                target = max(-0.9 * travel, min(0.9 * travel, target))
-                legs.append((round(target, 4), _move_s(target - previous, 0.4 * speed), 0.6))
+                target = round(max(-0.9 * travel, min(0.9 * travel, target)), 4)
+                legs.append((target, _move_s(target - previous, 0.4 * speed), 0.6))
                 previous = target
         elif motion_class == "sweep":
-            target = 0.9 * travel * rng.choice((-1, 1))
-            legs.append((round(target, 4), _move_s(target, 0.25 * speed), 0.8))
+            target = round(0.9 * travel * rng.choice((-1, 1)), 4)
+            legs.append((target, _move_s(target, 0.25 * speed), 0.8))
         else:
             raise ValueError(f"unknown motion class {motion_class!r}")
         if abs(legs[-1][0]) > 1e-12:

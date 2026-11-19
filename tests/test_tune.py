@@ -120,6 +120,20 @@ def test_tapes_stay_inside_every_envelope():
                 assert tapes.fits(tape, servo) is None, (name, seed, tape.name)
 
 
+def test_step_tapes_fit_a_short_axis_after_rounding():
+    """A 40 mm axis's sharp steps are 2.7 mm: rounding a target to 10 um AFTER timing its move made it 0.04 % too fast for the
+    envelope, and the sim refused the sweep's first rung. Every tape of every single-axis plant fits, and short envelopes too."""
+
+    from pidtuna.plants.basic_truths import crab_claw, mass_spring
+
+    servos = [mass_spring()[0], crab_claw()[0]]
+    servos += [replace(servos[0], envelope=replace(servos[0].envelope, travel_rad=travel, max_speed_rad_s=speed))
+               for travel in (0.004, 0.017, 0.04, 0.13) for speed in (0.05, 0.25, 0.7)]  # fmt: skip
+    for servo in servos:
+        for tape in [tapes.steps(servo)] + tapes.identification(servo) + tapes.evaluation(servo, seed=3):
+            assert tapes.fits(tape, servo) is None, (servo.envelope, tape.name)
+
+
 def test_a_worn_joint_is_fine_tuned_from_its_own_logs():
     """Commissioned, written, then worn (friction +40 %, inertia +25 %): the logs show the drift, and a twin trust region over kp and kd
     alone (the feed-forward stays the model's job) proposes gains that beat the deployed ones on fresh motion, as the twin predicted."""
