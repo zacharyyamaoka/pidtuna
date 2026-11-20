@@ -33,8 +33,9 @@ from typing import Any
 
 from . import gains as gainlib
 from . import tapes
-from .analytic import LoopModel, linear_range_kp
+from .analytic import LoopModel, linear_range_budget, linear_range_wn
 from .identify import calibrate_delay, identify
+from .identify import structural_mode as identify_mode
 from .log import Observer, TuningLog
 from .plant import run_many
 from .score import damping_from_overshoot, hold_noise_mrad, score
@@ -58,6 +59,9 @@ TRACKING_FLOOR_MRAD = 0.05
 # the refine bisects a gap between an admissible level and the rejected level above it until the two are this close (1.12x in wn: 1.25x in kp)
 BRACKET_MIN_RATIO = 1.12
 BRACKET_STEPS = 5
+# the structural chirp sweeps MODE_BAND x the datasheet mode, no faster than MODE_RATE_SHARE x the command rate (100 Hz rows: 40 Hz), at
+# MODE_SPEED_SHARE of the envelope's speed (a resonance multiplies it)
+MODE_BAND, MODE_RATE_SHARE, MODE_SPEED_SHARE = (0.5, 1.6), 0.4, 0.3
 STATED_ZETA_TOLERANCE = 0.02  # a candidate this close to the objective's damping ratio is "at the stated ratio"
 RUNNER_UP_STEP = 1.1  # each of verify's runners-up sits at least this much softer in wn than the one before (the pick first)
 RUNNERS_UP = 2
@@ -484,6 +488,23 @@ def tune(
         total = probe_gains.kp / start_gains.kp
         model, ident_traces, ident_gains = replace(softer, source=f"{softer.source}, at {total:.2g}x {start_name} gains"), softer_traces, probe_gains
         model_event(f"identified at {total:.2g}x {start_name} gains")
+    structural_hz, structural_source = None, None
+    if servo.structural_hz:
+        # WHY measure the mode (round 3, the conveyor): the sim's motor-side friction hid the belt's 17.4 Hz mode from every hold the sweep
+        # watched, so nothing stopped the climb past a third of it. A chirp through the band around the datasheet figure reads it off the
+        # motor side's response (identify.structural_mode); inconclusive - or a band past what the command rate can see - keeps the figure
+        low_hz, high_hz = MODE_BAND[0] * servo.structural_hz, min(MODE_BAND[1] * servo.structural_hz, MODE_RATE_SHARE * servo.command_rate_hz)
+        measured = None
+        if high_hz > 1.5 * low_hz:
+            speed = min(MODE_SPEED_SHARE * servo.envelope.max_speed_rad_s, 2 * math.pi * low_hz * 0.5 * servo.envelope.travel_rad)
+            mode_tape = Tape("mode-chirp", "chirp", speed_rad_s=round(speed, 5), f0_hz=round(low_hz, 3), f1_hz=round(high_hz, 3), duration_s=12.0, motion_class="ident")
+            mode_traces = run_many(plant, [(mode_tape, Controller(ident_gains, ff, label="structural chirp"))])
+            measured = identify_mode(mode_traces, low_hz, high_hz) if all(trace.complete for trace in mode_traces) else None
+            record.record("identify", name, "run", "structural chirp", gains=ident_gains, tapes=(mode_tape,), traces=mode_traces)
+        structural_hz, structural_source = (measured, "measured") if measured else (servo.structural_hz, "datasheet")
+        log(f"  structural mode {structural_hz:.3g} Hz ({structural_source}; datasheet {servo.structural_hz:.3g} Hz)")
+        record.record("identify", name, "structural mode", f"structural mode {structural_hz:.3g} Hz ({structural_source})",
+                      data={"hz": structural_hz, "source": structural_source, "datasheet_hz": servo.structural_hz, "band_hz": [low_hz, high_hz]})  # fmt: skip
     wn_found, zeta_found = gainlib.bandwidth_of(baseline.gains, model)
     log(f"  as found: wn {wn_found:.3g} rad/s, zeta {zeta_found:.2f}")
 
@@ -525,11 +546,17 @@ def tune(
     # 1.4x past where a 1 %-of-travel error saturates, and 2.8 % of its held-out rows did
     origin = servo.envelope.origin_rad or 0.0
     load = model.gravity_cos_nm if model.linear else model.gravity_sin_nm * math.sin(origin) + model.gravity_cos_nm * math.cos(origin)
-    kp_linear = linear_range_kp(model, LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load))
-    wn_linear = gainlib.bandwidth_of(Gains(kp_linear, 0.0), model)[0] if 0 < kp_linear < math.inf else math.inf
+    backlash = servo.priors.backlash_rad if servo.priors is not None else 0.0  # the datasheet's dead band: identification cannot see it
+    kp_linear = linear_range_budget(model, LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin,
+                                                 backlash_rad=backlash))  # fmt: skip
+    wn_linear = linear_range_wn(model, LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin,
+                                                 backlash_rad=backlash), objective.damping_ratio) if 0 < kp_linear < math.inf else math.inf  # fmt: skip
     if wn_linear < wn_max:
         wn_max = wn_linear
-        sweep_stop += f"; the linear range binds first (kp {kp_linear:.4g})"
+        sweep_stop += f"; the linear range binds first (kp + kd wn <= {kp_linear:.4g})"
+    if structural_hz and 2 * math.pi * structural_hz / 3.0 < wn_max:
+        wn_max = 2 * math.pi * structural_hz / 3.0  # the analytic stage's rule: a third of the first structural mode
+        sweep_stop += f"; a third of the {structural_source} structural mode ({structural_hz:.3g} Hz) binds first"
     log(f"  {sweep_stop}; deploy wn <= {wn_max:.3g} rad/s")
     record.record("sweep", name, "limit", f"{sweep_stop}; deploy wn <= {wn_max:.3g} rad/s",
                   data={"wn_onset": wn_onset, "wn_quiet": wn_quiet, "wn_max": wn_max, "wn_ceiling": ceiling, "noise_only": noise_only, "why": sweep_stop,
@@ -743,7 +770,9 @@ def tune(
         wn_onset=wn_onset,
         wn_max=wn_max,
         kd_ceiling=kd_cap,
-        kp_linear_range=kp_linear,
+        linear_range_budget=kp_linear,
+        structural_hz=structural_hz,
+        structural_source=structural_source,
         sweep_stop=sweep_stop,
         torque_delay_ms=1e3 * delay,
         delay_calibration=delay_how,

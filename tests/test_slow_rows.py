@@ -55,3 +55,38 @@ def test_a_spring_on_a_linear_axis_is_fitted_not_read_as_less_inertia():
     assert plain < 0.8 * truth.inertia_kg_m2  # the finding: without the term J reads low (or not at all)
     assert sprung.inertia_kg_m2 == pytest.approx(truth.inertia_kg_m2, rel=0.15)
     assert sprung.stiffness_nm_rad == pytest.approx(truth.spring_nm_rad, rel=0.15)
+
+
+def _two_mass_trace(motor_kg, link_kg, stiffness, rate_hz=100.0, seconds=12.0, seed=0):
+    """Motor-side position of a two-mass system driven by broadband torque, computed in the frequency domain (no controller)."""
+
+    from pidtuna.types import Controller, Gains, Tape, Trace
+
+    rng = np.random.default_rng(seed)
+    count = int(seconds * rate_hz)
+    t = np.arange(count) / rate_hz
+    torque = rng.standard_normal(count)
+    f = np.fft.rfftfreq(count, 1.0 / rate_hz)
+    s = 2j * np.pi * f
+    s[0] = 1e-9
+    damping = 0.02 * 2 * np.sqrt(stiffness * link_kg)
+    spring = stiffness + damping * s
+    plant = 1.0 / (motor_kg * s * s + spring * link_kg * s * s / (link_kg * s * s + spring)) if link_kg else 1.0 / ((motor_kg) * s * s)
+    plant[0] = 0.0  # no DC drift
+    q = np.fft.irfft(np.fft.rfft(torque) * plant, count)
+    zeros = np.zeros(count)
+    return Trace(tape=Tape("mode-chirp", "chirp", speed_rad_s=0.1, f0_hz=5.0, f1_hz=30.0, duration_s=seconds), controller=Controller(Gains(1.0, 0.1)), t=t,
+                 q=q, qd=zeros, tau_nm=torque, q_target=zeros, qd_target=zeros, tau_ff_nm=zeros, torque_cap_nm=1e9)  # fmt: skip
+
+
+def test_a_structural_mode_is_read_off_the_motor_sides_response_or_reported_inconclusive():
+    """Round 3, the conveyor: the tuner never saw the belt mode - the sim's friction hides it from the hold tests. A chirp through the
+    expected band and the peak of w^2 |X / T| (the motor side's inverse apparent inertia) find it; a rigid joint has none, and says so."""
+
+    from pidtuna.identify import structural_mode
+
+    motor, link, stiffness = 2.3, 23.0, 2.5e4
+    true_hz = np.sqrt(stiffness * (1 / motor + 1 / link)) / (2 * np.pi)  # 17.4 Hz
+    hz = structural_mode([_two_mass_trace(motor, link, stiffness)], 8.0, 30.0)
+    assert hz is not None and hz == pytest.approx(true_hz, rel=0.08)
+    assert structural_mode([_two_mass_trace(25.3, 0.0, stiffness)], 8.0, 30.0) is None

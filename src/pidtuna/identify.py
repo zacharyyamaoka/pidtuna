@@ -301,3 +301,40 @@ class Rls:
     def model(self) -> PlantModel:
         inertia, viscous, coulomb, g_sin, g_cos = (float(value) for value in self.theta)
         return PlantModel(inertia, max(0.0, viscous), max(0.0, coulomb), g_sin, g_cos, band_rad_s=self.band_rad_s, rows=self.updates, source="rls")
+
+
+MODE_PEAK_RATIO = 2.0  # a resonance stands at least this far above the band's median w^2 |X / T|
+MODE_EDGE = 0.1  # ... and at least this share of the band inside its edges (a peak at an edge is the band's, not the plant's)
+
+
+def structural_mode(traces: Sequence[Trace], low_hz: float, high_hz: float) -> float | None:
+    """The first structural mode (Hz) the motor side's response shows inside [low_hz, high_hz], or None when it shows none.
+
+    WHY w^2 |X / T|: it is the inverse of the inertia the motor side appears to have - flat on a rigid joint, peaking where a gearbox or
+    belt resonates (round 3: the conveyor's belt at 17.4 Hz, which the sim's motor-side friction hid from every hold the sweep watched).
+    X / T is the ratio of the windowed spectra of position and requested torque over each trace (averaged), smoothed over 9 bins."""
+
+    spectra = []
+    for trace in traces:
+        window = trace.window()
+        if len(window.t) < 64:
+            continue
+        dt = float(np.median(np.diff(window.t)))
+        taper = np.hanning(len(window.t))
+        position = np.fft.rfft((window.q - np.mean(window.q)) * taper)
+        torque = np.fft.rfft((window.tau_nm - np.mean(window.tau_nm)) * taper)
+        frequency = np.fft.rfftfreq(len(window.t), dt)
+        band = (frequency >= low_hz) & (frequency <= high_hz) & (np.abs(torque) > 0)
+        if band.sum() < 20:
+            continue
+        spectra.append((frequency[band], (2 * math.pi * frequency[band]) ** 2 * np.abs(position[band] / torque[band])))
+    if not spectra:
+        return None
+    frequency = spectra[0][0]
+    response = np.mean([np.interp(frequency, f, a) for f, a in spectra], axis=0)
+    smooth = np.convolve(response, np.ones(9) / 9, mode="same")
+    peak = int(np.argmax(smooth[4:-4])) + 4
+    span = high_hz - low_hz
+    if smooth[peak] < MODE_PEAK_RATIO * float(np.median(smooth)) or not (low_hz + MODE_EDGE * span <= frequency[peak] <= high_hz - MODE_EDGE * span):
+        return None
+    return float(frequency[peak])

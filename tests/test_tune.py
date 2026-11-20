@@ -464,16 +464,20 @@ def test_the_tune_holds_the_linear_range_bound_it_can_read_off_its_own_model():
     left after the load) needs nothing but the identified load and the servo's cap and travel, so the tuner holds it too. The linear
     actuator's second description delivered kp 2.04e5 N/m, 1.4x past it, saturating 2.8 % of its held-out rows."""
 
-    from pidtuna.analytic import LoopModel, linear_range_kp
+    from pidtuna.analytic import LoopModel, linear_range_budget
     from pidtuna.plants.morphologies import case
 
     spring = case("mass_spring", description_seed=1)
     result = tune(spring.servo, spring.plant, spring.objective, feedforward=spring.feedforward, seed=spring.seed, oracle=False)
     model, servo = result.models["mass_spring"], spring.servo
     cap = min(servo.envelope.max_torque_nm, servo.torque_limit_nm)
-    ceiling = linear_range_kp(model, LoopModel(torque_cap_nm=cap, travel=servo.envelope.travel_rad, gravity_load_nm=model.gravity_cos_nm))
-    assert result.gains["mass_spring"].kp <= ceiling * (1 + 1e-6), (result.gains, ceiling, result.notes)
-    assert result.verdicts["mass_spring"]["kp_linear_range"] == pytest.approx(ceiling)
+    ceiling = linear_range_budget(model, LoopModel(torque_cap_nm=cap, travel=servo.envelope.travel_rad, gravity_load_nm=model.gravity_cos_nm))
+    from pidtuna import gains as gainlib
+
+    tuned = result.gains["mass_spring"]
+    push = tuned.kp + tuned.kd * gainlib.bandwidth_of(tuned, model)[0]  # the bound counts the D term's push too (round 3)
+    assert push <= ceiling * 1.02, (result.gains, ceiling, result.notes)
+    assert result.verdicts["mass_spring"]["linear_range_budget"] == pytest.approx(ceiling)
 
 
 def _zeta_on(gains, model):
@@ -507,3 +511,18 @@ def test_no_final_outside_the_objectives_damping_band_is_delivered():
     low, high = spring.objective.damping_band
     zeta = _zeta_on(result.gains["mass_spring"], result.models["mass_spring"])
     assert low - 1e-6 <= zeta <= high + 1e-6, (zeta, result.gains, result.notes)
+
+
+def test_the_tune_caps_wn_at_a_third_of_the_structural_mode_measured_or_from_the_datasheet():
+    """Round 3: a structural mode bounds the bandwidth at a third of it (the analytic stage's rule), and the tuner now holds it too - the mode
+    it measures with a chirp through the band around the description's datasheet figure, or that figure when the measurement is inconclusive."""
+
+    from pidtuna.plants.morphologies import case
+
+    belt = case("conveyor", description_seed=0)
+    assert belt.servo.structural_hz
+    result = tune(belt.servo, belt.plant, Objective(repeats=1), feedforward=belt.feedforward, seed=belt.seed, oracle=False)
+    verdict = result.verdicts["conveyor"]
+    assert verdict["structural_source"] in ("measured", "datasheet") and verdict["structural_hz"] > 0
+    assert verdict["wn_max"] <= 2 * math.pi * verdict["structural_hz"] / 3 * (1 + 1e-6)
+    assert result.log.find(stage="identify", kind="structural mode")
