@@ -300,6 +300,18 @@ def sweep(
     return rows, None, f"no ringing in {SWEEP_MAX_RUNGS} rungs", limits
 
 
+def ringing_floor_mrad(servo: Servo) -> float:
+    """The lowest ringing threshold the gates may use for ``servo``: RINGING_FLOOR_MRAD, or half one count of its encoder when the board's
+    loop states one (``Servo.loop``), whichever is larger.
+
+    WHY half a count (hand_9, f1_j2): a pick was refused for "ringing" of 0.11 mrad against 0.05 - the hold flipping between two adjacent
+    counts of a 14-bit encoder (0.38 mrad a count), whose RMS reaches half a count - and the runner-up delivered regret 0.47. A finger's
+    factory gains never move it, so no as-found hold noise lifted the threshold off its floor."""
+
+    quantum = getattr(servo.loop, "position_quantum_rad", 0.0) if servo.loop is not None else 0.0
+    return max(RINGING_FLOOR_MRAD, 0.5 * 1e3 * quantum)
+
+
 def identification_scale(servo: Servo, model: PlantModel, gains: Gains | None = None) -> float:
     """Gain scale (kp and kd alike) of ``gains`` (default the as-found ones) at which to identify: 1 unless the loop is too fast
     for the command rate to see.
@@ -565,7 +577,7 @@ def tune(
     wn_found, zeta_found = gainlib.bandwidth_of(baseline.gains, model)
     log(f"  as found: wn {wn_found:.3g} rad/s, zeta {zeta_found:.2f}")
 
-    ringing_mrad = objective.ringing_mrad or max(3.0 * hold_noise_mrad(ident_traces), RINGING_FLOOR_MRAD)
+    ringing_mrad = objective.ringing_mrad or max(3.0 * hold_noise_mrad(ident_traces), ringing_floor_mrad(servo))
     torque_cap = min(servo.envelope.max_torque_nm, servo.torque_limit_nm)
     eval_tapes = [tapes.within_torque(tape, servo, model) for tape in tapes.evaluation(servo, seed=0)]
     held_out = [tapes.within_torque(tape, servo, model) for tape in tapes.evaluation(servo, seed=held_out_seed)]

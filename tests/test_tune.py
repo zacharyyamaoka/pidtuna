@@ -568,3 +568,23 @@ def test_a_pick_refused_on_held_out_for_saturation_alone_is_bisected_down_toward
     delivered = tuning.gains["lever"]
     assert delivered == max(passed, key=lambda event: wn_of(event.gains)).gains
     assert wn_of(delivered) > 1.1 * wn_of(runner_up.gains)
+
+
+def test_the_ringing_gate_does_not_read_one_encoder_counts_flicker_as_ringing():
+    """hand_9 under its first description, f1_j2 (regret 0.47): the pick (wn 312) was refused on held-out tapes for "ringing" of 0.11 mrad
+    against a 0.05 mrad threshold - the hold flipping between two adjacent counts of a 14-bit encoder (0.38 mrad a count; such a flicker's
+    RMS reaches half a count). The factory gains never move a finger, so no as-found hold noise raised the threshold off its floor. The
+    floor is at least half a count of the joint's encoder."""
+
+    import math
+
+    from pidtuna.plants.morphologies import case
+    from pidtuna.tune import RINGING_FLOOR_MRAD, ringing_floor_mrad
+
+    hand = case("hand_9", description_seed=0)
+    servo = hand.arm_plant.arm.joint("f1_j2")
+    count_mrad = 1e3 * 2 * math.pi / 2**14
+    assert ringing_floor_mrad(servo) == pytest.approx(0.5 * count_mrad)
+    assert ringing_floor_mrad(servo) > 0.11  # the flicker that refused the pick
+    lever = case("lever", description_seed=0)
+    assert ringing_floor_mrad(lever.servo) >= RINGING_FLOOR_MRAD
