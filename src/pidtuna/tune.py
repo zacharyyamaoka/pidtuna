@@ -587,7 +587,9 @@ def tune(
                 seen.add(controller.gains)
                 fresh.append(controller)
         for controller, (result, traces) in zip(fresh, evaluate(plant, fresh, eval_tapes, objective.repeats)):
-            reasons = rejections(result, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm) + above_ceiling(controller)
+            # WHY the band in the refine too (round 3, the gantry's Y): a grid point whose kp the guard clipped came out at zeta 1.08, was
+            # picked, and only verify refused it - falling back a whole level to a runner-up
+            reasons = rejections(result, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm) + above_ceiling(controller) + outside_band(controller)
             wn, zeta = gainlib.bandwidth_of(controller.gains, model)
             row = {"pass": pass_name, "controller": controller, "score": result, "cost": cost(result, reference, objective), "rejected": reasons, "wn": wn, "zeta": zeta}
             candidates.append(row)
@@ -603,10 +605,6 @@ def tune(
     candidates.append(baseline_row := {"pass": "as found", "controller": baseline, "score": reference, "cost": cost(reference, reference, objective),
                                        "rejected": rejections(reference, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm),
                                        "wn": wn_found, "zeta": zeta_found})  # fmt: skip
-    if seed:
-        log(f"{name}: the analytic seed")
-        run_pass("analytic", [Controller(seed, ff, label="analytic seed")])
-
     log(f"{name}: (wn, zeta) grid under the held feed-forward")
     floor = gainlib.wn_floor(model, servo)
     levels = sorted({round(min(max(level, floor), wn_max), 6) for level in (wn_found, 0.6 * wn_max, 0.8 * wn_max, wn_max) + ((wn_seed,) if wn_seed else ())})
@@ -643,6 +641,9 @@ def tune(
     if clipped and reachable < objective.damping_ratio - 1e-3:
         note(f"kd guard limits damping: at most zeta {reachable:.2f} within "
              f"{servo.envelope.kd_range[1]:g}x the board's kd (as found zeta {zeta_found:.2f}). Writing a higher kd and re-running would let it reach {objective.damping_ratio}.")
+    if seed:
+        log(f"{name}: the analytic seed")
+        run_pass("analytic", [Controller(seed, ff, label="analytic seed")])
     run_pass("gains", grid)
 
     # as found counts as the low end too: the lever's second description failed every grid candidate (stops at the as-found bandwidth,

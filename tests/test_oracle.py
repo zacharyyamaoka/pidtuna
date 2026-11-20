@@ -266,3 +266,27 @@ def test_the_linear_range_counts_the_derivative_push_too():
     small = Gains(0.3 * budget, 0.1)
     assert limits(model, loop, small, margin=2.0)["linear range"] == (small.kp + small.kd * gainlib.bandwidth_of(small, model)[0] <= budget)
     assert gains.kp + gains.kd * wn > budget
+
+
+def test_an_arm_joints_true_loop_takes_the_gravity_the_true_robot_has_over_the_travel():
+    """Round 3, the five-bar: the true loop modelled J2's gravity as a pendulum through home (3.86 N.m at most over the tapes' reach),
+    but the closed chain's real gravity torque climbs to 6.69 N.m at one end - the closed form's headroom was 2.8 N.m too generous. The
+    load the bound takes is the true robot's own over the reach (each pose re-assembled, the other actuated joints locked)."""
+
+    import numpy as np
+    from dataclasses import replace
+
+    from pidtuna.plants.morphologies import case
+    from pidtuna.plants.mujoco_arm import ArmSim
+
+    sim = case("five_bar", description_seed=0).arm_plant
+    servo = sim.arm.joint("joint_j2")
+    home, reach = servo.envelope.origin_rad, 0.95 * servo.envelope.travel_rad
+    worst = 0.0
+    for offset in (-reach, reach):
+        joints = tuple(replace(s, envelope=replace(s.envelope, origin_rad=s.envelope.origin_rad + offset)) if s.name == servo.name else s for s in sim.arm.joints)
+        moved = ArmSim(replace(sim.arm, joints=joints), sim.truths, mjcf_path=sim.mjcf_path, payload_kg=sim.payload_kg, payload_site=sim.payload_site)
+        model = moved.true_joint_model(servo.name)
+        worst = max(worst, abs(model.gravity_sin_nm * np.sin(home + offset) + model.gravity_cos_nm * np.cos(home + offset)))
+    loop = true_loop(sim.joint(servo.name), servo)
+    assert loop.origin_rad is None and abs(loop.gravity_load_nm) == pytest.approx(worst, rel=0.03)

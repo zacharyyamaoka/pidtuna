@@ -207,14 +207,14 @@ class _Rig:
             mujoco.mj_integratePos(model, qpos, velocity, 1.0)
         raise ValueError(f"the loop closures do not assemble at home (residual {np.linalg.norm(residual):.3g})")
 
-    def projection(self, dof: int, *, true: bool = False) -> tuple[float, np.ndarray]:
+    def projection(self, dof: int, *, true: bool = False, qpos: np.ndarray | None = None) -> tuple[float, np.ndarray]:
         """(effective inertia, motion direction v with v[dof] = 1) of actuated ``dof`` at home on the NOMINAL model (``true``: the
         TRUE one - payload in, the truth's armature; oracles and tests only), every other actuated dof locked, passive dofs free
         within the loop closures: a unit torque at ``dof`` accelerates it 1 / J_eff."""
 
         model = self.true if true else self.nominal
         data = mujoco.MjData(model)
-        data.qpos[:] = self.home_qpos
+        data.qpos[:] = self.home_qpos if qpos is None else qpos
         mujoco.mj_forward(model, data)
         mass = np.zeros((model.nv, model.nv))
         mujoco.mj_fullM(model, data, mass)
@@ -244,10 +244,10 @@ class _Rig:
         solution = np.linalg.lstsq(np.hstack(columns), data.qfrc_bias, rcond=None)[0]
         return solution[: len(self.dof_index)]
 
-    def gravity(self, direction: np.ndarray, *, true: bool = False) -> float:
+    def gravity(self, direction: np.ndarray, *, true: bool = False, qpos: np.ndarray | None = None) -> float:
         model = self.true if true else self.nominal
         data = mujoco.MjData(model)
-        data.qpos[:] = self.home_qpos
+        data.qpos[:] = self.home_qpos if qpos is None else qpos
         mujoco.mj_forward(model, data)
         return float(direction @ data.qfrc_bias)
 
@@ -375,6 +375,25 @@ class ArmSim:
         gravity_sin, gravity_cos = (0.0, gravity) if servo.linear else (gravity * math.sin(home), gravity * math.cos(home))
         return PlantModel(inertia_kg_m2=inertia, viscous_nm_s_rad=truth.viscous_nm_s_rad, coulomb_nm=truth.coulomb_nm, gravity_sin_nm=gravity_sin,
                           gravity_cos_nm=gravity_cos, source="TRUE model (oracle)", linear=servo.linear)
+
+    def true_gravity_over(self, name: str, reach: float, points: int = 9) -> float:
+        """The largest |gravity torque| the TRUE robot puts on joint ``name`` over home +- ``reach`` (every other actuated joint at home,
+        passive joints re-assembled into the loop closures at each pose). Oracles and tests only.
+
+        WHY (round 3, the five-bar): ``true_joint_model`` is a pendulum through home - 3.86 N.m at most over J2's reach - where the closed
+        chain's real torque climbs to 6.69 N.m at one end."""
+
+        rig = self._built()
+        index = [servo.name for servo in self.arm.joints].index(name)
+        home = np.array([servo.envelope.origin_rad or 0.0 for servo in self.arm.joints])
+        dof, worst = self._dof(name), 0.0
+        for offset in np.linspace(-reach, reach, points):
+            actuated = home.copy()
+            actuated[index] += offset
+            qpos = rig.assembled(actuated)
+            _, direction = rig.projection(dof, true=True, qpos=qpos)
+            worst = max(worst, abs(rig.gravity(direction, true=True, qpos=qpos)))
+        return worst
 
     def loop(self, name: str) -> dict[str, float]:
         """The joint's configured loop (what an analytic stability margin needs), from its hidden truth."""

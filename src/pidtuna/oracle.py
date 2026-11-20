@@ -25,7 +25,7 @@ import numpy as np
 
 from . import gains as gainlib
 from . import tapes as tape_math
-from .analytic import LoopModel, analytic_controller, limits, loop_of_truth
+from .analytic import TAPE_REACH, LoopModel, analytic_controller, limits, loop_of_truth
 from .log import TuningLog
 from .score import hold_noise_mrad
 from .tune import RINGING_FLOOR_MRAD, cheapest, cost, evaluate, rejections
@@ -90,7 +90,8 @@ def true_loop(plant: Plant, servo: Servo) -> LoopModel | None:
     # ArmSim filters the TRUE velocity and adds white noise after the filter: its velocity noise is the truth's alone
     return LoopModel(delay_s=configured["delay_s"], torque_bandwidth_hz=configured["torque_bandwidth_hz"], velocity_filter_hz=configured["velocity_filter_hz"],
                      loop_hz=configured["loop_hz"], velocity_noise_rad_s=joint.velocity_noise_rad_s, position_quantum_rad=quantum, torque_cap_nm=cap,
-                     travel=servo.envelope.travel_rad, gravity_load_nm=gravity_load, origin_rad=origin)  # fmt: skip
+                     travel=servo.envelope.travel_rad,
+                     gravity_load_nm=sim.true_gravity_over(name, TAPE_REACH * servo.envelope.travel_rad) if callable(getattr(sim, "true_gravity_over", None)) else gravity_load)  # fmt: skip
 
 
 def closed_form_ideal(plant: Plant, servo: Servo, objective: Objective | None = None) -> tuple[Gains, dict[str, Any]] | None:

@@ -526,3 +526,20 @@ def test_the_tune_caps_wn_at_a_third_of_the_structural_mode_measured_or_from_the
     assert verdict["structural_source"] in ("measured", "datasheet") and verdict["structural_hz"] > 0
     assert verdict["wn_max"] <= 2 * math.pi * verdict["structural_hz"] / 3 * (1 + 1e-6)
     assert result.log.find(stage="identify", kind="structural mode")
+
+
+def test_no_refine_candidate_outside_the_band_is_admissible():
+    """Round 3, the gantry's Y: a grid point whose kp the guard clipped came out at zeta 1.08 and was picked; only verify refused it,
+    and the tune fell a whole level back to a runner-up. The band applies in the refine as it does at verify."""
+
+    from pidtuna.plants.morphologies import case
+
+    gantry = case("gantry", description_seed=0)
+    servo = gantry.arm_plant.arm.joint("axis_y")
+    goal = gantry.objective
+    result = tune(servo, gantry.arm_plant.joint("axis_y", holds={}), goal, feedforward=gantry.feedforward["axis_y"], seed=gantry.seed["axis_y"], oracle=False)
+    low, high = goal.damping_band
+    rows = [event for event in result.log.find(stage="refine", kind="candidate")]
+    outside = [event for event in rows if not low - 1e-3 <= event.data["zeta"] <= high + 1e-3]
+    assert outside, "the premise: the clipped grid offers points outside the band"
+    assert all(any("outside the objective's band" in reason for reason in event.gates["rejected"]) for event in outside)
