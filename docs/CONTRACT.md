@@ -102,3 +102,9 @@ kp and kd land within 20 % of the closed-form ideal where one exists, and regret
 - Failing test first for every behaviour change; changing an old feed-forward assertion is expected — list every test file
   touched in the handoff.
 - Lanes never add dependencies or touch `pyproject.toml` / `uv.lock` without the dispatcher.
+
+**Amendment 2 (v2.2): on a multi-joint robot, a joint is not asked to beat perfect knowledge.** It passes the regret bar when its
+tuned cost is within 15 % of the search ideal's (as before) *or* within 15 % of the closed form's cost on the true plant. WHY: on
+gain-margin-bound fingers the closed form computed from the truth already scores 0.16-0.30 against the search (gallery a6), because
+the search sits at the band edge at exactly the gain margin while a tuner must leave room for a J it identifies to about 15 %.
+Search regret stays reported beside it. Single-joint cases keep the search bar alone. Thresholds unchanged.
