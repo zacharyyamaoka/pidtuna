@@ -148,7 +148,7 @@ PASS_MIN_SPAN = 0.5  # share of the passes' span the paired bins must cover
 
 def gravity_from_passes(
     traces: Iterable[Trace], model: PlantModel, *, band_rad_s: float = 0.01, sample_phase: float = 0.5, torque_delay_s: float = 0.0,
-    spring_origin: float | None = None,
+    spring_origin: float | None = None, reach: tuple[float, float] | None = None,
 ) -> PlantModel:
     """``model`` with its gravity terms read from the up and down passes over the same positions, its inertia, viscous and spring kept.
 
@@ -159,6 +159,11 @@ def gravity_from_passes(
     what is left after J qdd and b qd is gravity at that position, measured, not extrapolated. Only the gentler half of the rows (|qdd|
     at most its median) counts, so the inertia's own error leaks in least. The chirp, which plays around the origin, is left out.
     Too few paired bins, or bins over too little of the span: ``model`` unchanged.
+
+    ``reach`` (low, high positions): also measure the largest |gravity| held over it into ``gravity_reach_nm`` - the paired bins, and at
+    each end of the reach the fit plus the mean residual of the two bins nearest it (the fit carries the shape out, the bins correct its
+    level; carrying the end bins' own slope out instead read the lever 6 % high and a parabola the five-bar's other joint 11 % high). WHY (the five-bar): a closed chain's gravity is not a sinusoid in the
+    joint's own angle, and the fit's extrapolation fell 13 % short of what the chain holds at the edge of the reach.
     """
 
     moves = [trace for trace in traces if trace.tape.kind != "chirp"]
@@ -190,7 +195,18 @@ def gravity_from_passes(
     else:
         basis = np.column_stack([np.sin(centres), np.cos(centres)]) * root[:, None]
         g_sin, g_cos = (float(value) for value in np.linalg.lstsq(basis, values, rcond=None)[0])
-    return replace(model, gravity_sin_nm=g_sin, gravity_cos_nm=g_cos, source=f"{model.source}; gravity from paired passes ({len(centres)} bins)")
+    measured = None
+    if reach is not None:
+        order = np.argsort(centres)
+        x, y = np.asarray(centres)[order], np.asarray(values / root)[order]
+        def fit(position: float | np.ndarray) -> float | np.ndarray:
+            return g_cos + 0.0 * np.asarray(position) if model.linear else g_sin * np.sin(position) + g_cos * np.cos(position)
+
+        residual = y - fit(x)
+        ends = [fit(reach[0]) + residual[:2].mean(), fit(reach[1]) + residual[-2:].mean()]
+        measured = float(max(np.max(np.abs(y)), *(abs(end) for end in ends)))
+    return replace(model, gravity_sin_nm=g_sin, gravity_cos_nm=g_cos, gravity_reach_nm=measured,
+                   source=f"{model.source}; gravity from paired passes ({len(centres)} bins)")
 
 
 def _solve(matrix: np.ndarray, torque: np.ndarray, columns: Sequence[int]) -> tuple[np.ndarray, float, float]:

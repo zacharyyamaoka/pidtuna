@@ -178,7 +178,7 @@ def _single(name: str, description_seed: int, objective: Objective) -> Case:
     factory, truth, structural, title, unit = _single_truth(name)
     model, factors = described_single(name, truth, factory, description_seed)
     seed, _ = analytic_controller(model, configured_loop(truth, factory, model, structural_hz=structural), objective)
-    servo = replace(_guarded(factory, seed), priors=model, structural_hz=structural or None)
+    servo = replace(_guarded(factory, seed), priors=model, structural_hz=structural or None, loop=configured_loop(truth, factory, model))
     plant = ServoSim(servo, truth)
     ideal = closed_form_ideal(plant, servo, objective)
     _check_guard(name, servo, ideal[0])
@@ -308,7 +308,7 @@ def arm_case(name: str, description_seed: int, objective: Objective) -> Case:
         if model_feedforward:
             feedforward = replace(feedforward, inertia_kg_m2=0.0, gravity_sin_nm=0.0, gravity_cos_nm=0.0)  # the box adds friction only
         described[servo.name], seeds[servo.name], feedforwards[servo.name] = model, seed, feedforward
-        guarded.append(replace(_guarded(servo, seed), priors=model, feedforward=Feedforward(linear=servo.linear)))
+        guarded.append(replace(_guarded(servo, seed), priors=model, feedforward=Feedforward(linear=servo.linear), loop=joint_loop(sim, servo)))
     arm = replace(arm, joints=tuple(guarded))
     sim = _sim(arm, truths, path, payload_kg, payload_site)
     ratios = {}

@@ -33,7 +33,7 @@ from typing import Any
 
 from . import gains as gainlib
 from . import tapes
-from .analytic import LoopModel, linear_range_budget, linear_range_wn
+from .analytic import TAPE_REACH, LoopModel, limits, linear_range_budget, linear_range_wn, max_bandwidth
 from .identify import calibrate_delay, gravity_from_passes, identify
 from .identify import structural_mode as identify_mode
 from .log import Observer, TuningLog
@@ -49,6 +49,13 @@ SWEEP_MAX_RUNGS = 14
 SWEEP_MAX_CROSSINGS = 4
 RINGING_FLOOR_MRAD = 0.05
 MAX_IDENT_WN_DT = 0.5
+# WHY margins on the identified model (the simulated hands): the tune can hold a rule only on what it identified, and a finger's inertia
+# came back +9 % and -3 % at the softest probe the guard allows, its viscous 2x - the gain margin moves with J one for one, the damping
+# with b and sqrt(J). Held exactly on the identified model, the delivered gains broke the gain margin by 9-14 % and the band's floor by
+# 7 % on the truth. So the tune holds the gain margin with GAIN_MARGIN_SPARE to spare and keeps the damping inside the objective's band
+# shrunk by DAMPING_SPARE at each edge; the oracle and the search keep the band and margin exactly as the caller set them
+GAIN_MARGIN_SPARE = 0.10
+DAMPING_SPARE = 0.05
 IDENT_SOFTENINGS = 2  # at most this many softer re-identifications
 DELAY_KD_SCALES = (0.6, 1.6)  # the same chirp at a 2.7x kd ratio: a clean test of the state/torque delay
 STOP_FLOOR_MRAD = 0.05
@@ -295,11 +302,17 @@ def identification_scale(servo: Servo, model: PlantModel, gains: Gains | None = 
     """
 
     gains = gains or servo.gains
-    wn, _ = gainlib.bandwidth_of(gains, model)
+    # WHY the smaller of the identified and the described inertia (the simulated hands): a fit at wn.dt ~3 reads J high - a finger 8.9x its
+    # truth - and that J makes the same gains look slow, so the check that should soften the probe passed it. The description's figure is
+    # independent of that bias; the faster of the two bandwidths decides
+    inertia = min(model.inertia_kg_m2, servo.priors.inertia_kg_m2) if servo.priors is not None and servo.priors.inertia_kg_m2 > 0 else model.inertia_kg_m2
+    wn, _ = gainlib.bandwidth_of(gains, replace(model, inertia_kg_m2=inertia))
     wn_dt = wn / servo.command_rate_hz
     if wn_dt <= MAX_IDENT_WN_DT or gains.kp <= 0:
         return 1.0
-    floor = servo.envelope.gain_scale_range[0] * servo.gains.kp / gains.kp
+    (kp_low, _), (kd_low, _) = servo.gain_bounds()
+    # the guard's floor for kp AND kd: the probe scales both, and a kd under the guard is a run the plant refuses
+    floor = max(kp_low / gains.kp, kd_low / gains.kd if gains.kd > 0 else 0.0)
     sag_floor = model.gravity_nm / (0.25 * servo.envelope.travel_rad * gains.kp)
     return min(1.0, max((MAX_IDENT_WN_DT / wn_dt) ** 2, floor, sag_floor))
 
@@ -493,7 +506,9 @@ def tune(
         # WHY (the lever under a wrong description): the joint-wide fit extrapolated gravity's slope, which trades against inertia when the tracked motion's
         # acceleration runs collinear with its position; the linear-range ceiling below needs gravity at the edge of the reach, so read
         # it from the passes over those positions (identify.gravity_from_passes)
-        passes = gravity_from_passes(ident_traces, model, sample_phase=sample_phase, torque_delay_s=delay, spring_origin=spring.get("spring_origin"))
+        home, reach = servo.envelope.origin_rad or 0.0, TAPE_REACH * servo.envelope.travel_rad
+        passes = gravity_from_passes(ident_traces, model, sample_phase=sample_phase, torque_delay_s=delay, spring_origin=spring.get("spring_origin"),
+                                     reach=(home - reach, home + reach))  # fmt: skip
         if passes is not model:
             log(f"  gravity from paired passes: sin {passes.gravity_sin_nm:.3g} cos {passes.gravity_cos_nm:.3g} N.m (the fit read {model.gravity_sin_nm:.3g} / {model.gravity_cos_nm:.3g})")
             model = passes
@@ -535,6 +550,16 @@ def tune(
     record.record("refine", name, "reference", "as found on the evaluation tapes", gains=baseline.gains, tapes=eval_tapes, score=reference,
                   gates={"ringing_mrad": ringing_mrad, "chatter_nm": chatter_nm}, data={"wn": wn_found, "zeta": zeta_found, "cost": cost(reference, reference, objective)},
                   traces=reference_traces[: len(eval_tapes)])  # fmt: skip
+    if model.gravity_reach_nm is not None:
+        # WHY the evaluation tapes too (the five-bar): the identification tapes stop at 80 % of the travel, and a closed chain's gravity
+        # climbs past them - carried out from the identification bins, the five-bar's j2 read 5.8 N.m where the chain holds 6.7 at the
+        # reach. The as-found run on the evaluation tapes goes to the reach itself; its passes pair up with the identification's
+        home, reach = servo.envelope.origin_rad or 0.0, TAPE_REACH * servo.envelope.travel_rad
+        wider = gravity_from_passes(list(ident_traces) + list(reference_traces), model, sample_phase=sample_phase, torque_delay_s=delay,
+                                    spring_origin=spring.get("spring_origin"), reach=(home - reach, home + reach))  # fmt: skip
+        if wider is not model and wider.gravity_reach_nm is not None:
+            log(f"  gravity held over the reach: {wider.gravity_reach_nm:.3g} (the identification tapes alone: {model.gravity_reach_nm:.3g})")
+            model = replace(model, gravity_reach_nm=wider.gravity_reach_nm)
 
     log(f"{name}: bandwidth sweep at zeta {objective.damping_ratio}")
     wn_seed = gainlib.bandwidth_of(seed, model)[0] if seed else None
@@ -567,6 +592,20 @@ def tune(
     if structural_hz and 2 * math.pi * structural_hz / 3.0 < wn_max:
         wn_max = 2 * math.pi * structural_hz / 3.0  # the analytic stage's rule: a third of the first structural mode
         sweep_stop += f"; a third of the {structural_source} structural mode ({structural_hz:.3g} Hz) binds first"
+    # WHY every analytic bound on the identified model and the board's stated loop (the simulated hands): with only the sweep and the linear
+    # range, fingers whose sweep never rang came back at 2-6x under the objective's gain margin and 2-3x past one encoder count's share of
+    # the cap on the truth - rules the oracle's search obeys, so their regret read negative. The same ``analytic.limits`` the closed form
+    # and the search hold (gain margin with the loop's delay, current loop and filter; one encoder count; the structural mode; the linear
+    # range), on what the tune identified; the board's configuration is stated, not identified (``Servo.loop``)
+    stated_loop = None
+    if servo.loop is not None:
+        stated_loop = replace(servo.loop, torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin,
+                              backlash_rad=backlash, velocity_noise_rad_s=0.0, structural_hz=structural_hz or 0.0,
+                              min_damping=objective.damping_band[0])  # fmt: skip
+        wn_rules, binding = max_bandwidth(model, stated_loop, zeta=objective.damping_ratio, margin=objective.gain_margin * (1.0 + GAIN_MARGIN_SPARE))
+        if wn_rules < wn_max:
+            wn_max = wn_rules
+            sweep_stop += f"; the {binding} bound on the identified loop binds first"
     log(f"  {sweep_stop}; deploy wn <= {wn_max:.3g} rad/s")
     record.record("sweep", name, "limit", f"{sweep_stop}; deploy wn <= {wn_max:.3g} rad/s",
                   data={"wn_onset": wn_onset, "wn_quiet": wn_quiet, "wn_max": wn_max, "wn_ceiling": ceiling, "noise_only": noise_only, "why": sweep_stop,
@@ -599,7 +638,7 @@ def tune(
         for controller, (result, traces) in zip(fresh, evaluate(plant, fresh, eval_tapes, objective.repeats)):
             # WHY the band in the refine too (round 3, the gantry's Y): a grid point whose kp the guard clipped came out at zeta 1.08, was
             # picked, and only verify refused it - falling back a whole level to a runner-up
-            reasons = rejections(result, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm) + above_ceiling(controller) + outside_band(controller)
+            reasons = rejections(result, reference, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm) + above_ceiling(controller) + outside_band(controller) + outside_bounds(controller)
             wn, zeta = gainlib.bandwidth_of(controller.gains, model)
             row = {"pass": pass_name, "controller": controller, "score": result, "cost": cost(result, reference, objective), "rejected": reasons, "wn": wn, "zeta": zeta}
             candidates.append(row)
@@ -618,7 +657,8 @@ def tune(
     log(f"{name}: (wn, zeta) grid under the held feed-forward")
     floor = gainlib.wn_floor(model, servo)
     levels = sorted({round(min(max(level, floor), wn_max), 6) for level in (wn_found, 0.6 * wn_max, 0.8 * wn_max, wn_max) + ((wn_seed,) if wn_seed else ())})
-    zetas = refine_zetas(objective)
+    band_low, band_high = objective.damping_band[0] * (1.0 + DAMPING_SPARE), objective.damping_band[1] / (1.0 + DAMPING_SPARE)
+    zetas = sorted({min(max(zeta, band_low), band_high) for zeta in refine_zetas(objective)})
     def at(wn: float, zeta: float) -> tuple[Gains, float]:
         """Guarded closed-form gains at (wn, zeta), kd held under the sweep's noise budget when it found one."""
 
@@ -636,7 +676,6 @@ def tune(
             if all(gains != controller.gains for controller in grid):
                 grid.append(Controller(gains, ff, label=f"wn {wn:.3g} zeta {zeta_effective:.2f}"))
     reachable = max((gainlib.bandwidth_of(controller.gains, model)[1] for controller in grid), default=0.0)
-    band_low, band_high = objective.damping_band
 
     def outside_band(controller: Controller) -> list[str]:
         """WHY (the linear actuator's second description): its analytic start, from a description saying 1.75x the inertia, carried
@@ -648,11 +687,22 @@ def tune(
         if (controller.gains.kp, controller.gains.kd) == (baseline.gains.kp, baseline.gains.kd):
             return []
         zeta = gainlib.bandwidth_of(controller.gains, model)[1]
-        return [] if band_low - 1e-3 <= zeta <= band_high + 1e-3 else [f"damping {zeta:.2f} outside the objective's band {band_low:g}-{band_high:g}"]
+        return [] if band_low - 1e-3 <= zeta <= band_high + 1e-3 else [f"damping {zeta:.2f} outside the objective's band {objective.damping_band[0]:g}-{objective.damping_band[1]:g} less its {DAMPING_SPARE:.0%} spare ({band_low:.3g}-{band_high:.3g})"]
+
+    def outside_bounds(controller: Controller) -> list[str]:
+        """Every analytic bound but the damping (``outside_band`` holds that) on the identified model and the stated loop; as found exempt."""
+
+        if stated_loop is None or (controller.gains.kp, controller.gains.kd) == (baseline.gains.kp, baseline.gains.kd):
+            return []
+        # a hair under the gains: a grid point placed exactly on a bound (the deploy ceiling is that bound) must not fail it by rounding
+        nudged = replace(controller.gains, kp=controller.gains.kp * (1 - 1e-6), kd=controller.gains.kd * (1 - 1e-6))
+        failed = [rule for rule, ok in limits(model, stated_loop, nudged, margin=objective.gain_margin * (1.0 + GAIN_MARGIN_SPARE), min_damping=band_low).items()
+                  if not ok and rule != "damping"]  # fmt: skip
+        return [f"breaks the {', '.join(failed)} bound on the identified loop"] if failed else []
     if reachable < band_low - 1e-3:
         kd_needed = max(0.0, 2.0 * band_low * wn_found * model.inertia_kg_m2 - model.viscous_nm_s_rad)
         scale = kd_needed / baseline.gains.kd if baseline.gains.kd > 0 else math.inf
-        note(f"No gains inside the guard reach the objective's damping band {band_low:g}-{band_high:g}: its kd ({servo.envelope.kd_range[1]:g}x the board's) gives at "
+        note(f"No gains inside the guard reach the objective's damping band {objective.damping_band[0]:g}-{objective.damping_band[1]:g} (less its {DAMPING_SPARE:.0%} spare): its kd ({servo.envelope.kd_range[1]:g}x the board's) gives at "
              f"most zeta {reachable:.2f} (as found zeta {zeta_found:.2f}), so every candidate is refused and the tune kept the as-found gains. A kd guard of at least "
              f"{scale:.2g}x would reach zeta {band_low:g} at the as-found bandwidth.")
     elif clipped and reachable < objective.damping_ratio - 1e-3:
@@ -737,7 +787,7 @@ def tune(
     passing, refused, refused_why = [], [], {}
 
     def final_check(controller: Controller, result: Score, traces: Sequence[Trace]) -> bool:
-        reasons = rejections(result, before, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm) + above_ceiling(controller) + outside_band(controller)
+        reasons = rejections(result, before, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm) + above_ceiling(controller) + outside_band(controller) + outside_bounds(controller)
         final_cost = cost(result, before, objective)
         record.record("verify", name, "final", controller.label, gains=controller.gains, tapes=held_out, score=result,
                       gates={"rejected": reasons, "beats_as_found": final_cost <= gate}, data={"cost": final_cost}, traces=traces)  # fmt: skip

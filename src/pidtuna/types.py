@@ -177,6 +177,10 @@ class PlantModel:
     stiffness_nm_rad: float = 0.0
     # the gearbox's dead band (rad; a linear axis m) as the description states it - what an error must also cross before the gears push
     backlash_rad: float = 0.0
+    # the largest |gravity| the joint was MEASURED to hold over the tapes' reach (N.m; a linear axis N), from the paired passes, or None.
+    # WHY (the five-bar): a closed chain's gravity is not g_s sin q + g_c cos q in its own angle, and the fit's extrapolation to the reach
+    # read 5.8 N.m where the chain holds 6.7; ``analytic.gravity_over_reach`` takes the larger of the fit and this
+    gravity_reach_nm: float | None = None
 
     def feedforward(
         self, coulomb_fraction: float = 1.0, *, band_rad_s: float = 0.05, viscous: bool = True, inertia: bool = True, gravity: bool = True
@@ -253,6 +257,10 @@ class Servo:
     # the first structural mode the description knows (Hz: a gearbox's or a belt's stiffness against the inertia split, from the
     # datasheet); None = none known. The tune measures it around this figure and caps the bandwidth at a third of what it finds
     structural_hz: float | None = None
+    # the board's loop as configured (an ``analytic.LoopModel``: delay, current loop, velocity filter, control rate, one encoder count) -
+    # configuration, not identification; None = not stated. WHY (the simulated hands): without it the tune held no analytic bound but the
+    # linear range, and delivered fingers at 2-6x under the gain margin its own objective sets and 2-3x past one encoder count's share of the cap
+    loop: Any = None
 
     @property
     def linear(self) -> bool:

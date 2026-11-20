@@ -116,12 +116,14 @@ TAPE_REACH = 0.95  # the furthest any evaluation tape moves from the origin, as 
 
 
 def gravity_over_reach(model: PlantModel, origin: float, reach: float) -> float:
-    """The largest |gravity| the model predicts over origin +- reach (a linear axis: its constant force)."""
+    """The largest |gravity| the model predicts over origin +- reach (a linear axis: its constant force) - or, when larger, what the joint
+    was measured to hold there (``PlantModel.gravity_reach_nm``)."""
 
+    measured = model.gravity_reach_nm or 0.0
     if model.linear:
-        return abs(model.gravity_cos_nm)
+        return max(abs(model.gravity_cos_nm), measured)
     q = np.linspace(origin - reach, origin + reach, 401)
-    return float(np.max(np.abs(model.gravity_sin_nm * np.sin(q) + model.gravity_cos_nm * np.cos(q))))
+    return max(float(np.max(np.abs(model.gravity_sin_nm * np.sin(q) + model.gravity_cos_nm * np.cos(q)))), measured)
 
 
 def limits(model: PlantModel, loop: LoopModel, gains: Gains, *, margin: float, min_damping: float | None = None) -> dict[str, bool]:
