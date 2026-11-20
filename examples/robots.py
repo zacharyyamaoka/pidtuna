@@ -35,6 +35,7 @@ start from that description and the nominal feed-forward; ``tune`` / ``tune_arm`
             "ungraded": str | null,               # why there is no regret (the search found no admissible candidate), in words
             "on_truth": {rule: float},            # the delivered gains replayed on the truth (oracle.rules_on_truth): value / limit per
                                                   # rule, > 1 breaks it (damping floor and ceiling, gain margin, encoder count, linear range)
+            "identified": {"inertia_error", "viscous_error"} | null,  # the tune's identified model against the truth: model / truth - 1
             "closed_form_error": {"kp", "kd"},    # tuned / closed form - 1
             "checks": {"regret": bool, "closed_form": bool | null},
             "pass": bool}]}]}
@@ -449,11 +450,23 @@ def grade(morphology, tuning) -> dict:
                                                         "box": closed_form_box(morphology, tuning, name, ideal) if morphology.exact_closed_form else None},
             "search": {"kp": ideal.search.kp, "kd": ideal.search.kd, "cost": _finite(ideal.search_cost), "gain_margin": _search_margin(plant, servo, ideal.search)},
             "regret": _finite(ideal.regret), "ungraded": ideal.ungraded, "closed_form_error": error,
-            "on_truth": {rule: entry["ratio"] for rule, entry in rules_on_truth(plant, servo, tuned, morphology.objective).items()}, "checks": {"regret": regret_ok, "closed_form": closed_ok}, "pass": passed,
+            "on_truth": {rule: entry["ratio"] for rule, entry in rules_on_truth(plant, servo, tuned, morphology.objective).items()},
+            "identified": _identification_error(tuning.models.get(name), plant), "checks": {"regret": regret_ok, "closed_form": closed_ok}, "pass": passed,
         })  # fmt: skip
     wrong = max(max(ratio, 1.0 / ratio) for ratio in morphology.inertia_ratio.values()) >= MIN_WRONGNESS
     return {"robot": morphology.name, "title": morphology.title, "dof": morphology.dof, "description_seed": morphology.description_seed, "unit": morphology.unit,
             "exact_closed_form": morphology.exact_closed_form, "description_wrong_enough": wrong, "pass": bool(every and wrong and joints), "joints": joints}
+
+
+def _identification_error(model, plant) -> dict | None:
+    """The identified J and b against the truth (model / truth - 1), None when either is missing."""
+
+    from pidtuna.oracle import true_model
+
+    truth = true_model(plant)
+    if model is None or truth is None or not truth.inertia_kg_m2 or not truth.viscous_nm_s_rad:
+        return None
+    return {"inertia_error": model.inertia_kg_m2 / truth.inertia_kg_m2 - 1.0, "viscous_error": model.viscous_nm_s_rad / truth.viscous_nm_s_rad - 1.0}
 
 
 def gallery_case(name: str, seed: int, out: Path, log=lambda _: None) -> dict:

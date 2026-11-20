@@ -470,3 +470,19 @@ def test_the_arm_back_off_bisects_between_the_last_passing_and_first_failing_ban
     best = refine_bandwidth(256.0, 320.0, lambda wn: wn <= limit)
     assert 256.0 < best <= limit and best >= limit / (320.0 / 256.0) ** (0.5**REFINE_STEPS)
     assert refine_bandwidth(256.0, 320.0, lambda wn: False) == 256.0  # nothing higher passes: it stays where it passed
+
+
+def test_a_finger_pushed_by_its_partner_is_not_backed_off_to_the_factory_gains():
+    """hand_6 under its first description, finger f1: the coordinated check read f1_j1's hold moving 0.11 mrad at 2.5 Hz while its partner
+    moved - against coupled modes of 41 and 52 Hz - and blamed it. Each back-off made it worse (the push over a softer hold), and after five
+    the joint went back to the factory gains, 346 mrad of tracking. Replayed alone it is quiet: it is pushed, not ringing, and keeps its tune."""
+
+    from pidtuna.arm import tune_arm
+    from pidtuna.plants.morphologies import case
+
+    hand = case("hand_6", description_seed=0)
+    tuning = tune_arm(hand.arm_plant, hand.objective, feedforward=hand.feedforward, seeds=hand.seed, oracle=False)
+    servo = hand.arm_plant.arm.joint("f1_j1")
+    delivered = tuning.gains["f1_j1"]
+    assert (delivered.kp, delivered.kd) != (servo.gains.kp, servo.gains.kd), "reverted to the factory gains"
+    assert not any("f1_j1: coordinated motion" in note for note in tuning.notes), [note for note in tuning.notes if "f1_j1" in note]

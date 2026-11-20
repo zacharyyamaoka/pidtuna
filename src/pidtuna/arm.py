@@ -290,8 +290,12 @@ class CoordinatedCheck:
             rings = True
         elif ringing > threshold and own:
             # WHY the same company: below the cap a joint whose hold moves because its partners push it rings MORE when
-            # softened, one whose own gain rings rings less - so it is the joint's only if > 1.5x its as-found controller in that company
-            rings = ringing > 1.5 * self.company_ringing(name, combination)
+            # softened, one whose own gain rings rings less - so it is the joint's only if > 1.5x its as-found controller in that company.
+            # WHY measured alone too (hand_6, finger f1): the factory gains never move a finger, so its as-found controller "rings" 0 in any
+            # company and every tuned one offended - f1_j1 at 0.11 mrad, at 2.5 Hz against coupled modes of 41 and 52 Hz, 0.19 / 0.28 /
+            # 0.39 mrad at each back-off (partners pushing it, not its loop) until it was reverted to the factory's 346 mrad. Replayed with
+            # its partners still, a joint that is quiet is being pushed, and that is not its ringing
+            rings = ringing > 1.5 * self.company_ringing(name, combination) and self.solo_ringing(name, combination) > threshold
         else:
             rings = False
         # WHY saturation and chatter too: a pick alternating +-3 N.m - 100 % of rows at the cap, 4.2 N.m of chatter - would pass

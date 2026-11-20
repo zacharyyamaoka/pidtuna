@@ -54,7 +54,11 @@ MAX_IDENT_WN_DT = 0.5
 # with b and sqrt(J). Held exactly on the identified model, the delivered gains broke the gain margin by 9-14 % and the band's floor by
 # 7 % on the truth. So the tune holds the gain margin with GAIN_MARGIN_SPARE to spare and keeps the damping inside the objective's band
 # shrunk by DAMPING_SPARE at each edge. Each spare is bandwidth given away, but at 5 % / 3 % ten of 26 fingers still broke the gain
-# margin by 5-11 % on the truth. The oracle and the search keep the band and margin exactly as the caller set them
+# margin by 5-11 % on the truth. Measured over all 40 finger joints of the four hands, both descriptions: |J error| median 8.5 %, 90th
+# percentile 16 %, worst 28 %; viscous median 12 %, worst +181 % (b is a few percent of a finger's kd, ~10 % at a fingertip, so it moves the damping less than J does). A loop
+# placed by wn.dt (0.15-0.25), a ladder of loops, partners held stiff and a delay calibrated where the finger moves did not bring J under
+# 3 %: the 100 Hz command-rate rows against ~45 Hz finger loops, with Coulomb friction several times the inertial torque, are the limit; the
+# spares stay. The oracle and the search keep the band and margin exactly as the caller set them
 GAIN_MARGIN_SPARE = 0.10
 DAMPING_SPARE = 0.05
 MIN_TRUSTED_ROWS = 300  # fewer moving rows than this at the as-found gains: identify again at the analytic seed's, when there is one
