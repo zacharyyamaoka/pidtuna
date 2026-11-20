@@ -442,7 +442,7 @@ The earlier a4 page said 26 of 26, and that was wrong in the way that matters: <
 </div>
 <h3>Round 9's effect on identification, finger joints (40 joints) and the rest</h3>
 <div class="table"><table><thead><tr><th></th><th>before (round 7)</th><th>after (round 9)</th></tr></thead><tbody>
-<tr><td>finger J error: median / p90 / worst</td><td>8.2 / 15.2 / 27.6 %</td><td class="good">4.7 / 8.4 / 9.3 %</td></tr>
+<tr><td>finger J error: median / p90 / worst</td><td>8.4 / 15.2 / 27.6 %</td><td class="good">5.1 / 8.4 / 9.3 %</td></tr>
 <tr><td>finger viscous error, p90</td><td>123 %</td><td class="good">2 %</td></tr>
 <tr><td>non-finger worst J error</td><td>11.5 %</td><td class="warn">21.3 % ({esc(non_finger_worst[0][0])} seed {non_finger_worst[0][1]} {esc(non_finger_worst[0][2])})</td></tr></tbody></table></div>
 <p class="muted">The non-finger J worsened on five_bar joint_j2; I have not isolated why (the 7.5 % filter leaves it fewer rows, which is the likely suspect). That joint is admissible on the truth in both seeds (see caveats 1 and 2).</p>
@@ -484,7 +484,7 @@ The earlier a4 page said 26 of 26, and that was wrong in the way that matters: <
 <h3>2. Non-finger J got worse in round 9</h3>
 <p>Worst J error across non-finger joints went from 11.5 % to {100 * non_finger_worst[1]:.1f} %, on {esc(non_finger_worst[0][0])} seed {non_finger_worst[0][1]} {esc(non_finger_worst[0][2])}. It is five_bar's joint_j2, the same joint as the failing case, on its other seed; that seed still passes.</p>
 <h3>3. The 100 Hz logging is a limit, not a fix</h3>
-<p>The 1 kHz experiment (branch <code>exp/finger-1khz</code>, not merged) corrected the viscous error but not J, so the logging stays at 100 Hz and the finger J error of 4.7 / 8.4 / 9.3 % (median / p90 / worst) is what the speed-share rule can reach.</p>
+<p>The 1 kHz experiment (branch <code>exp/finger-1khz</code>, not merged) corrected the viscous error but not J, so the logging stays at 100 Hz and the finger J error of 5.1 / 8.4 / 9.3 % (median / p90 / worst) is what the speed-share rule can reach.</p>
 <h3>4. Stored pass flags and the acceptance test disagree on three rows</h3>
 <p>The a8 <code>results.json</code> flags three joints FAIL (two hand_6 fingers and five_bar joint_j2). The acceptance test applies amendment 2 and passes the two hand_6 cases, which this page follows. If amendment 2 is reverted, those two cases return to FAIL and the count is 23 of 26.</p>
 <h3>5. The verify bisection selects on the held-out tapes</h3>
@@ -516,7 +516,7 @@ The earlier a4 page said 26 of 26, and that was wrong in the way that matters: <
 <ul>
 <li><b>Amendment 2:</b> a multi-joint joint also passes within 15 % of the closed form's cost on the true plant (an autopicked default). <span class="undo">Undo: <code>git revert 83e64eb</code>; two hand_6 cases then fail (23 of 26).</span></li>
 <li><b>The inertia interval:</b> a pooled J outside its tapes becomes an interval, opened only past a 5 % gap to the tapes' own fits. <span class="undo">Undo: <code>git revert 3be53b5</code>.</span></li>
-<li><b>The 7.5 % speed share:</b> identification uses only rows faster than 7.5 % of the joint's top speed. <span class="undo">Undo: <code>git revert 2872729</code>; finger J error returns to 8.2 / 15.2 / 27.6 %.</span></li>
+<li><b>The 7.5 % speed share:</b> identification uses only rows faster than 7.5 % of the joint's top speed. <span class="undo">Undo: <code>git revert 2872729</code>; finger J error returns to 8.4 / 15.2 / 27.6 %.</span></li>
 <li><b>The half-count ringing floor:</b> the ringing gate's floor is at least half an encoder count. <span class="undo">Undo: <code>git revert 27e3725</code>.</span></li>
 <li><b>Keeping 100 Hz telemetry:</b> the 1 kHz experiment fixed viscous error but not J. <span class="undo">Undo: merge <code>exp/finger-1khz</code> (not merged).</span></li>
 </ul>
