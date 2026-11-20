@@ -31,6 +31,20 @@ from .types import AS_DESCRIBED, Arm, ArmPlant, Controller, Feedforward, Gains, 
 
 BACK_OFF = 0.8
 BACK_OFF_ROUNDS = 5
+REFINE_STEPS = 3  # bisections per backed-off joint once the arm passes
+
+
+def refine_bandwidth(passing: float, failing: float, passes: Callable[[float], bool], steps: int = REFINE_STEPS) -> float:
+    """The highest bandwidth found to pass between ``passing`` (known to) and ``failing`` (known not to), bisecting in log wn ``steps``
+    times on ``passes(wn)``.
+
+    WHY (round 3, hand_6 f1_j0): fixed 0.8x back-offs took the joint from wn 802 to 263 rad/s (kp 16.8) while the oracle's ideal passed
+    the same coordinated check at kp 35 - each step can land a whole 0.8x below the limit."""
+
+    for _ in range(steps):
+        middle = math.sqrt(passing * failing)
+        passing, failing = (middle, failing) if passes(middle) else (passing, middle)
+    return passing
 CHECK_TAPE_SETS = 4
 
 
@@ -360,6 +374,7 @@ def tune_arm(
     saturation_regresses, above_ceiling, worse_than_single_axis_allows = check.saturation_regresses, check.above_ceiling, check.worse_than_single_axis_allows
     tried: list[tuple[dict[str, Controller], dict[str, Score], Mapping[str, Sequence[Trace]]]] = []
 
+    failed_at: dict[str, list[float]] = {}  # per joint, the bandwidths it was backed off from
     for round_index in range(BACK_OFF_ROUNDS + 1):
         after_traces = run_all(controllers)
         after = _scores(after_traces)
@@ -394,6 +409,36 @@ def tune_arm(
                    else "rang" if after[name].ringing_mrad > verdicts[name]["ringing_threshold_mrad"] else "tracked worse")
             notes.append(f"{name}: coordinated motion {why}; backed off to wn {target_wn:.3g} rad/s (round {round_index + 1}).")
             record.record("arm", name, "back off", notes[-1], gains=softer, data={"round": round_index + 1, "wn": target_wn, "why": why})
+            failed_at.setdefault(name, []).append(wn)
+    if not offenders and failed_at:
+        # the arm passes: win back what the 0.8x steps overshot, one backed-off joint at a time, each probe held to the same whole-arm check
+        # (and never left past the ringing cap, which the check lets a pushed joint keep)
+        for name in sorted(failed_at, key=lambda joint: [servo.name for servo in arm.joints].index(joint), reverse=True):
+            model, servo = models[name], arm.joint(name)
+            zeta = gainlib.bandwidth_of(results[name].gains[name], model)[1]
+            current = gainlib.bandwidth_of(controllers[name].gains, model)[0]
+            last_failed = min(failed_at[name])
+            if last_failed <= current * 1.02:
+                continue
+            state = {"controllers": controllers, "after": after, "after_traces": after_traces}
+
+            def passes(wn: float) -> bool:
+                gains, _ = gainlib.guarded(model, servo, wn=wn, zeta=zeta)
+                trial = {**state["controllers"], name: replace(state["controllers"][name], gains=gains, label=f"tuned, backed off to wn {wn:.3g} for the arm")}
+                trial_traces = run_all(trial)
+                trial_scores = _scores(trial_traces)
+                tried.append((trial, trial_scores, trial_traces))
+                ok = (not any(offends(other, trial_scores, trial, trial_traces) for other in results)
+                      and trial_scores[name].ringing_mrad <= objectives.get(name, objective).ringing_cap_mrad)  # fmt: skip
+                if ok:
+                    state.update(controllers=trial, after=trial_scores, after_traces=trial_traces)
+                return ok
+
+            found = refine_bandwidth(current, last_failed, passes)
+            controllers, after, after_traces = state["controllers"], state["after"], state["after_traces"]
+            if found > current * (1 + 1e-9):
+                notes.append(f"{name}: bisected back up to wn {found:.3g} rad/s between the passing {current:.3g} and the failing {last_failed:.3g}.")
+                record.record("arm", name, "back off", notes[-1], gains=controllers[name].gains, data={"wn": found, "why": "bisect"})
     if offenders:
         # WHY choose among whole combinations (the five-bar): reverting only the offending joint left it beside a tuned
         # partner it was never tuned against - worse than everything as found. Keep the best combination that left no joint worse

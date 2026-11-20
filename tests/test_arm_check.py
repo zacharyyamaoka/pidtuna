@@ -457,3 +457,16 @@ def test_best_finishing_never_delivers_a_combination_that_tripped():
     assert own_trip(as_found[2]["a"]) and not own_trip(as_found[2]["b"])
     assert best_finishing([as_found, softer, tuned], ["a", "b"]) is tuned
     assert best_finishing([as_found], ["a", "b"]) is None
+
+
+def test_the_arm_back_off_bisects_between_the_last_passing_and_first_failing_bandwidth():
+    """Round 3, hand_6 f1_j0: fixed 0.8x back-offs took the joint from wn 802 to 263 rad/s (kp 16.8) in five rounds, while the oracle's
+    ideal passed the same coordinated check at kp 35. Once the arm passes, each backed-off joint bisects between its passing bandwidth and
+    the one that last failed, keeping a probe only if the whole check still passes."""
+
+    from pidtuna.arm import REFINE_STEPS, refine_bandwidth
+
+    limit = 300.0
+    best = refine_bandwidth(256.0, 320.0, lambda wn: wn <= limit)
+    assert 256.0 < best <= limit and best >= limit / (320.0 / 256.0) ** (0.5**REFINE_STEPS)
+    assert refine_bandwidth(256.0, 320.0, lambda wn: False) == 256.0  # nothing higher passes: it stays where it passed
