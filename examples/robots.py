@@ -33,6 +33,8 @@ start from that description and the nominal feed-forward; ``tune`` / ``tune_arm`
                                                   # margin on the true loop model (the closed form holds objective.gain_margin = 2)
             "regret": float,                      # tuned cost / search cost - 1 (null when ungraded)
             "ungraded": str | null,               # why there is no regret (the search found no admissible candidate), in words
+            "on_truth": {rule: float},            # the delivered gains replayed on the truth (oracle.rules_on_truth): value / limit per
+                                                  # rule, > 1 breaks it (damping floor and ceiling, gain margin, encoder count, linear range)
             "closed_form_error": {"kp", "kd"},    # tuned / closed form - 1
             "checks": {"regret": bool, "closed_form": bool | null},
             "pass": bool}]}]}
@@ -418,7 +420,7 @@ def closed_form_box(morphology, tuning, name: str, ideal) -> dict | None:
 def grade(morphology, tuning) -> dict:
     """One gallery row: per joint the tuned, closed-form and search-ideal gains and costs, and the acceptance test's verdicts."""
 
-    from pidtuna.oracle import closed_form_ideal
+    from pidtuna.oracle import closed_form_ideal, rules_on_truth
 
     joints, every = [], True
     seeds = morphology.seed if isinstance(morphology.seed, dict) else {morphology.servo.name: morphology.seed}
@@ -446,7 +448,8 @@ def grade(morphology, tuning) -> dict:
                                                         "regret": None if closed_cost is None or not ideal.search_cost else closed_cost / ideal.search_cost - 1.0,
                                                         "box": closed_form_box(morphology, tuning, name, ideal) if morphology.exact_closed_form else None},
             "search": {"kp": ideal.search.kp, "kd": ideal.search.kd, "cost": _finite(ideal.search_cost), "gain_margin": _search_margin(plant, servo, ideal.search)},
-            "regret": _finite(ideal.regret), "ungraded": ideal.ungraded, "closed_form_error": error, "checks": {"regret": regret_ok, "closed_form": closed_ok}, "pass": passed,
+            "regret": _finite(ideal.regret), "ungraded": ideal.ungraded, "closed_form_error": error,
+            "on_truth": {rule: entry["ratio"] for rule, entry in rules_on_truth(plant, servo, tuned, morphology.objective).items()}, "checks": {"regret": regret_ok, "closed_form": closed_ok}, "pass": passed,
         })  # fmt: skip
     wrong = max(max(ratio, 1.0 / ratio) for ratio in morphology.inertia_ratio.values()) >= MIN_WRONGNESS
     return {"robot": morphology.name, "title": morphology.title, "dof": morphology.dof, "description_seed": morphology.description_seed, "unit": morphology.unit,

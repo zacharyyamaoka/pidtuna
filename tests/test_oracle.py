@@ -268,25 +268,20 @@ def test_the_linear_range_counts_the_derivative_push_too():
     assert gains.kp + gains.kd * wn > budget
 
 
-def test_an_arm_joints_true_loop_takes_the_gravity_the_true_robot_has_over_the_travel():
-    """Round 3, the five-bar: the true loop modelled J2's gravity as a pendulum through home (3.86 N.m at most over the tapes' reach),
-    but the closed chain's real gravity torque climbs to 6.69 N.m at one end - the closed form's headroom was 2.8 N.m too generous. The
-    load the bound takes is the true robot's own over the reach (each pose re-assembled, the other actuated joints locked)."""
-
-    import numpy as np
-    from dataclasses import replace
+def test_an_arm_joints_true_loop_takes_the_gravity_the_true_robot_holds_over_the_travel():
+    """The five-bar's J2. Round 3: the true loop modelled its gravity as a pendulum through home (3.86 N.m at most over the reach), but a
+    closed chain's load climbs toward one end - the load the bound takes is over the reach. Round 5: the constrained projection of the
+    bias force (the other actuated joint locked) read 6.69 N.m there, yet the true robot, brought to each pose from below and from
+    above, holds 5.27 N.m at most (soft loop closures and passive-joint friction the projection does not carry; at home it holds 3.16
+    N.m where the projection says 3.86). A closed chain's true load is what its joint is measured to hold, over the reach."""
 
     from pidtuna.plants.morphologies import case
-    from pidtuna.plants.mujoco_arm import ArmSim
 
     sim = case("five_bar", description_seed=0).arm_plant
     servo = sim.arm.joint("joint_j2")
-    home, reach = servo.envelope.origin_rad, 0.95 * servo.envelope.travel_rad
-    worst = 0.0
-    for offset in (-reach, reach):
-        joints = tuple(replace(s, envelope=replace(s.envelope, origin_rad=s.envelope.origin_rad + offset)) if s.name == servo.name else s for s in sim.arm.joints)
-        moved = ArmSim(replace(sim.arm, joints=joints), sim.truths, mjcf_path=sim.mjcf_path, payload_kg=sim.payload_kg, payload_site=sim.payload_site)
-        model = moved.true_joint_model(servo.name)
-        worst = max(worst, abs(model.gravity_sin_nm * np.sin(home + offset) + model.gravity_cos_nm * np.cos(home + offset)))
+    reach = 0.95 * servo.envelope.travel_rad
+    held = sim.true_held_gravity(servo.name, reach)
     loop = true_loop(sim.joint(servo.name), servo)
-    assert loop.origin_rad is None and abs(loop.gravity_load_nm) == pytest.approx(worst, rel=0.03)
+    assert loop.origin_rad is None and abs(loop.gravity_load_nm) == pytest.approx(held)
+    pendulum = sim.true_joint_model(servo.name).gravity_nm
+    assert pendulum < held < sim.true_gravity_over(servo.name, reach)  # more than at home, less than the projection says

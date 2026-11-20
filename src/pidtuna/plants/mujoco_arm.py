@@ -395,6 +395,42 @@ class ArmSim:
             worst = max(worst, abs(rig.gravity(direction, true=True, qpos=qpos)))
         return worst
 
+    def true_held_gravity(self, name: str, reach: float, points: int = 5) -> float:
+        """The largest |gravity| joint ``name`` is MEASURED to hold on the true robot over home +- ``reach``: at each of ``points`` positions
+        it is brought in from below and from above under its as-found gains, and the mean of the two steady torques (friction cancels) is
+        the load there. Oracles and tests only; cached per joint and reach.
+
+        WHY measured (the five-bar, closed chain): the constrained projection of the bias force read 3.86 N.m at home and 6.69 N.m at the
+        reach, but the true robot's J2 holds 2.77 N.m coming down and 3.56 N.m coming up at home - 3.16 N.m - under soft loop closures
+        and passive-joint friction the projection does not carry. The rules are graded on what the joint really holds."""
+
+        cache = self.__dict__.setdefault("_held_gravity", {})
+        key = (name, round(reach, 9), points)
+        if key not in cache:
+            from ..types import Tape
+
+            from ..types import Controller, Gains
+
+            servo = self.arm.joint(name)
+            plant = self.joint(name, holds={})
+            # the stiffest gains the guard allows: factory gains sag a closed chain's joint past its travel under its own weight
+            (_, kp_high), (_, kd_high) = servo.gain_bounds()
+            controller = Controller(Gains(0.99 * kp_high, 0.99 * kd_high), servo.feedforward, label="held gravity")
+            edge, worst = 0.99 * servo.envelope.travel_rad, 0.0
+            for offset in np.linspace(-reach, reach, points):
+                held = []
+                for via in (max(offset - 0.05 * reach - 0.005, -edge), min(offset + 0.05 * reach + 0.005, edge)):
+                    tape = Tape("held gravity", "waypoints", legs=((round(via, 6), 0.6, 0.2), (round(float(offset), 6), 0.6, 1.2)), motion_class="ident")
+                    trace = plant.run(tape, controller)
+                    t = trace.t
+                    settled = (t > 1.6) & (t < 2.3)  # the second hold's last 0.7 s, before the tape returns to the origin
+                    if trace.reason != "complete" or not settled.any():
+                        raise ValueError(f"{name}: the held-gravity hold at {offset:+.3g} rad did not finish ({trace.reason})")
+                    held.append(float(np.mean(trace.tau_nm[settled])))
+                worst = max(worst, abs(0.5 * (held[0] + held[1])))
+            cache[key] = worst
+        return cache[key]
+
     def loop(self, name: str) -> dict[str, float]:
         """The joint's configured loop (what an analytic stability margin needs), from its hidden truth."""
 

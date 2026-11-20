@@ -26,7 +26,7 @@ import numpy as np
 
 from . import gains as gainlib
 from . import tapes as tape_math
-from .analytic import TAPE_REACH, LoopModel, analytic_controller, limits, loop_of_truth
+from .analytic import TAPE_REACH, LoopModel, analytic_controller, gain_margin, limits, linear_range_budget, loop_of_truth
 from .log import TuningLog
 from .score import hold_noise_mrad
 from .tune import RINGING_FLOOR_MRAD, cheapest, cost, evaluate, rejections
@@ -92,7 +92,49 @@ def true_loop(plant: Plant, servo: Servo) -> LoopModel | None:
     return LoopModel(delay_s=configured["delay_s"], torque_bandwidth_hz=configured["torque_bandwidth_hz"], velocity_filter_hz=configured["velocity_filter_hz"],
                      loop_hz=configured["loop_hz"], velocity_noise_rad_s=joint.velocity_noise_rad_s, position_quantum_rad=quantum, torque_cap_nm=cap,
                      travel=servo.envelope.travel_rad,
-                     gravity_load_nm=sim.true_gravity_over(name, TAPE_REACH * servo.envelope.travel_rad) if callable(getattr(sim, "true_gravity_over", None)) else gravity_load)  # fmt: skip
+                     gravity_load_nm=_true_gravity_load(sim, name, TAPE_REACH * servo.envelope.travel_rad, gravity_load))  # fmt: skip
+
+
+def _true_gravity_load(sim: Any, name: str, reach: float, fallback: float) -> float:
+    """The true load over the reach: a closed chain's MEASURED on the true robot (``ArmSim.true_held_gravity``), an open chain's the
+    constrained projection of the bias force (``ArmSim.true_gravity_over``) - the two agree on an open chain, not under soft closures."""
+
+    if callable(getattr(sim, "true_held_gravity", None)) and getattr(sim._built(), "closed", False):
+        return sim.true_held_gravity(name, reach)
+    if callable(getattr(sim, "true_gravity_over", None)):
+        return sim.true_gravity_over(name, reach)
+    return fallback
+
+
+def rules_on_truth(plant: Plant, servo: Servo, gains: Gains, objective: Objective | None = None) -> dict[str, dict[str, Any]]:
+    """Every rule the oracle's search holds its candidates to, measured for ``gains`` on the plant's TRUE model and loop: per rule its
+    ``value``, ``limit`` and ``ratio`` (value over limit, oriented so that > 1 breaks the rule) - the damping band (both edges), the gain
+    margin (>= ``objective.gain_margin``, with the loop's delay, current loop and velocity filter), one encoder count (kp x count <= 1 % of
+    the cap), the structural mode (wn <= a third of it) and the linear range (kp + kd wn <= the budget). The same rules as
+    ``search_ideal``'s, so a tune can be graded on what the search was allowed. Empty when the plant hides its truth."""
+
+    objective = objective or Objective()
+    model, loop = true_model(plant), true_loop(plant, servo)
+    if model is None or loop is None:
+        return {}
+    wn, zeta = gainlib.bandwidth_of(gains, model)
+    band_low, band_high = objective.damping_band
+    margin = gain_margin(model.inertia_kg_m2, model.viscous_nm_s_rad, gains, loop, model.stiffness_nm_rad)
+    out: dict[str, dict[str, Any]] = {
+        "damping floor": {"value": zeta, "limit": band_low, "ratio": band_low / zeta if zeta > 0 else math.inf},
+        "damping ceiling": {"value": zeta, "limit": band_high, "ratio": zeta / band_high},
+        "gain margin": {"value": margin, "limit": objective.gain_margin, "ratio": objective.gain_margin / margin if margin > 0 else math.inf},
+    }
+    if loop.position_quantum_rad > 0 and math.isfinite(loop.torque_cap_nm):
+        push = gains.kp * loop.position_quantum_rad
+        out["encoder count"] = {"value": push, "limit": loop.quantum_fraction * loop.torque_cap_nm, "ratio": push / (loop.quantum_fraction * loop.torque_cap_nm)}
+    if loop.structural_hz:
+        out["structural mode"] = {"value": wn, "limit": 2 * math.pi * loop.structural_hz / 3.0, "ratio": wn / (2 * math.pi * loop.structural_hz / 3.0)}
+    budget = linear_range_budget(model, loop)
+    if math.isfinite(budget):
+        push = gains.kp + gains.kd * wn
+        out["linear range"] = {"value": push, "limit": budget, "ratio": push / budget if budget > 0 else math.inf}
+    return out
 
 
 def closed_form_ideal(plant: Plant, servo: Servo, objective: Objective | None = None) -> tuple[Gains, dict[str, Any]] | None:
