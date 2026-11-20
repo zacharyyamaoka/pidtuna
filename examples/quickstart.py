@@ -60,8 +60,8 @@ def main() -> None:
     print(f"identified J {tuning.models['elbow'].inertia_kg_m2:.4g} kg.m2 (truth {truth.inertia_kg_m2:.4g})")
     ideal = (tuning.ideal or {}).get("elbow")
     if ideal is not None:
-        print(f"oracle: closed form on the true model kp {ideal.closed_form.kp:.3g} kd {ideal.closed_form.kd:.3g}; "
-              f"search ideal kp {ideal.search.kp:.3g} kd {ideal.search.kd:.3g}; regret {ideal.regret:.3f}")
+        graded = f"ungraded, {ideal.ungraded}" if ideal.ungraded else f"search ideal kp {ideal.search.kp:.3g} kd {ideal.search.kd:.3g}; regret {ideal.regret:.3f}"
+        print(f"oracle: closed form on the true model kp {ideal.closed_form.kp:.3g} kd {ideal.closed_form.kd:.3g}; {graded}")
 
     document = gains_document(tuning, servo)
     joint = document["joints"]["elbow"]

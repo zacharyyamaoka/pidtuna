@@ -641,14 +641,21 @@ def tune(
     def outside_band(controller: Controller) -> list[str]:
         """WHY (the linear actuator's second description): its analytic start, from a description saying 1.75x the inertia, carried
         1.32x the kd its bandwidth needs - zeta 1.05 on the joint as identified, outside the band the caller set - and came back as the
-        incumbent. A final outside the band is refused like one that rings; as found is exempt, and so is a guard whose kd cannot reach
-        the band at all (that tune already says kd is the bottleneck)."""
+        incumbent. A final outside the band is refused like one that rings; only as found is exempt (keeping it changes nothing).
+        WHY no exemption for a guard whose kd cannot reach the band (``pidtuna sim lever`` under the default 0.25-2x guard): it delivered
+        zeta 0.22 against a 0.65 floor - the tuner never delivers outside the band; it keeps the as-found gains and says the guard is why."""
 
-        if (controller.gains.kp, controller.gains.kd) == (baseline.gains.kp, baseline.gains.kd) or reachable < band_low - 1e-3:
+        if (controller.gains.kp, controller.gains.kd) == (baseline.gains.kp, baseline.gains.kd):
             return []
         zeta = gainlib.bandwidth_of(controller.gains, model)[1]
         return [] if band_low - 1e-3 <= zeta <= band_high + 1e-3 else [f"damping {zeta:.2f} outside the objective's band {band_low:g}-{band_high:g}"]
-    if clipped and reachable < objective.damping_ratio - 1e-3:
+    if reachable < band_low - 1e-3:
+        kd_needed = max(0.0, 2.0 * band_low * wn_found * model.inertia_kg_m2 - model.viscous_nm_s_rad)
+        scale = kd_needed / baseline.gains.kd if baseline.gains.kd > 0 else math.inf
+        note(f"No gains inside the guard reach the objective's damping band {band_low:g}-{band_high:g}: its kd ({servo.envelope.kd_range[1]:g}x the board's) gives at "
+             f"most zeta {reachable:.2f} (as found zeta {zeta_found:.2f}), so every candidate is refused and the tune kept the as-found gains. A kd guard of at least "
+             f"{scale:.2g}x would reach zeta {band_low:g} at the as-found bandwidth.")
+    elif clipped and reachable < objective.damping_ratio - 1e-3:
         note(f"kd guard limits damping: at most zeta {reachable:.2f} within "
              f"{servo.envelope.kd_range[1]:g}x the board's kd (as found zeta {zeta_found:.2f}). Writing a higher kd and re-running would let it reach {objective.damping_ratio}.")
     if seed:

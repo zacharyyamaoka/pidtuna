@@ -102,7 +102,7 @@ def ideal_dict(ideal: IdealResult | None) -> dict[str, Any] | None:
         return None
     return _clean({"closed_form": None if ideal.closed_form is None else gains_dict(ideal.closed_form), "closed_form_cost": ideal.closed_form_cost,
                    "search": gains_dict(ideal.search), "search_cost": ideal.search_cost, "tuned_cost": ideal.tuned_cost, "regret": ideal.regret,
-                   "candidates": ideal.candidates})  # fmt: skip
+                   "candidates": ideal.candidates, "ungraded": ideal.ungraded})  # fmt: skip
 
 
 def joint_document(tuning: Tuning, servo: Servo) -> dict[str, Any]:

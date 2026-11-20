@@ -17,6 +17,7 @@ tuned, as-found and closed-form gains are candidates too, so the search's best i
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -227,23 +228,37 @@ def search_ideal(
                [max(0.05, best["zeta"] + step) for step in FINE_ZETA] if math.isfinite(best["zeta"]) else COARSE_ZETAS), "fine")  # fmt: skip
     admissible = [row for row in rows if not row["rejected"] and math.isfinite(row["cost"])]
     best = cheapest(rows)
+    ungraded = None
     if best is None:
-        # nothing the rules allow (a guard whose kd cannot reach the objective's damping band, say): no ideal to grade against
+        # nothing the rules allow (a guard whose kd cannot reach the objective's damping band, say): no ideal to grade against - say so in
+        # words, with the commonest refusals, rather than let a NaN regret stand for it
         best = {**rows[0], "cost": math.nan}
+        counts: dict[str, list] = {}  # a refusal's kind (its numbers blanked) -> [an example, how many]
+        for row in rows:
+            for reason in row["rejected"]:
+                entry = counts.setdefault(re.sub(r"-?\d+(\.\d+)?(e-?\d+)?", "#", reason), [reason, 0])
+                entry[1] += 1
+        common = "; ".join(f"{example}{f' (x{count})' if count > 1 else ''}" for example, count in sorted(counts.values(), key=lambda item: -item[1])[:3])
+        played = f"the {len(rows)} played were refused" if len(rows) != 1 else "the one played was refused"
+        ungraded = (f"no admissible candidate among the {len(rows) + outside_rules} the search considered ({outside_rules} broke the objective's damping band"
+                    f" or an analytic bound before playing; {played}{': ' + common if common else ''}) - no ideal to grade against")
 
     tuned_row = next((row for row in rows if tuned is not None and row["gains"] == tuned), None)
     tuned_cost = tuned_row["cost"] if tuned_row is not None else math.nan
     closed_row = next((row for row in rows if closed_form is not None and row["gains"] == closed_form), None)
     regret = tuned_cost / best["cost"] - 1.0 if math.isfinite(best["cost"]) and best["cost"] > 0 and math.isfinite(tuned_cost) else math.nan
-    log(f"  oracle: search ideal kp {best['gains'].kp:.4g} kd {best['gains'].kd:.4g} (cost {best['cost']:.3g}, {len(rows)} candidates); "
-        f"tuned cost {tuned_cost:.3g}, regret {regret:.3g}")
+    if ungraded is not None:
+        log(f"  oracle: {ungraded}")
+    else:
+        log(f"  oracle: search ideal kp {best['gains'].kp:.4g} kd {best['gains'].kd:.4g} (cost {best['cost']:.3g}, {len(rows)} candidates); "
+            f"tuned cost {tuned_cost:.3g}, regret {regret:.3g}")
     return IdealResult(closed_form=closed_form, search=best["gains"], search_cost=best["cost"], tuned_cost=tuned_cost, regret=regret,
                        closed_form_cost=closed_row["cost"] if closed_row is not None else None, search_score=best["score"], candidates=len(rows) + outside_rules,
                        info={"ringing_mrad": ringing_mrad, "chatter_nm": chatter_nm, "wn_band": [low, high], "levels": len(levels), "admissible": len(admissible),
                              "outside_rules": outside_rules,
                              "ranked": [(row["gains"], row["cost"], row["wn"], row["score"]) for row in sorted(admissible, key=lambda row: row["cost"])],
                              "tuned_rejected": tuned_row["rejected"] if tuned_row is not None else None,
-                             "closed_form_rejected": closed_row["rejected"] if closed_row is not None else None})  # fmt: skip
+                             "closed_form_rejected": closed_row["rejected"] if closed_row is not None else None}, ungraded=ungraded)  # fmt: skip
 
 
 def fill_ideal(
@@ -275,8 +290,9 @@ def fill_ideal(
                       data={key: value for key, value in info.items() if key != "label"} | {"inside_guard": gainlib.within(gains, servo)})  # fmt: skip
     result = search_ideal(servo, plant, objective, feedforward=feedforward, tapes=tapes, tuned=tuning.gains[name], reference=reference, tuned_score=tuned_score,
                           ringing_mrad=ringing_mrad, chatter_nm=chatter_nm, closed_form=closed_gains, record=record, log=log)  # fmt: skip
-    record.record("ideal", name, "result", f"search ideal kp {result.search.kp:.4g} kd {result.search.kd:.4g}; regret {result.regret:.3g}", gains=result.search,
-                  score=result.search_score, data={"search_cost": result.search_cost, "tuned_cost": result.tuned_cost, "regret": result.regret,
+    label = f"ungraded: {result.ungraded}" if result.ungraded else f"search ideal kp {result.search.kp:.4g} kd {result.search.kd:.4g}; regret {result.regret:.3g}"
+    record.record("ideal", name, "result", label, gains=result.search,
+                  score=result.search_score, data={"search_cost": result.search_cost, "tuned_cost": result.tuned_cost, "regret": result.regret, "ungraded": result.ungraded,
                                                    "closed_form_cost": result.closed_form_cost, "candidates": result.candidates,
                                                    "closed_form": None if closed_gains is None else {"kp": closed_gains.kp, "kd": closed_gains.kd}})  # fmt: skip
     tuning.ideal = {**(tuning.ideal or {}), name: result}
@@ -348,6 +364,7 @@ def coordinated_ideals(tuning: Tuning, arm_plant: Any, baseline: Mapping[str, Co
         info = dict(ideal.info) | {"arm_check": {"resolved": resolved, "rounds": len(history), "stepped": index[name], "offending": name in offenders_at_end,
                                                  "per_joint_search": {"kp": ideal.search.kp, "kd": ideal.search.kd, "cost": ideal.search_cost}}}  # fmt: skip
         ideals[name] = replace(ideal, search=gains, search_cost=search_cost, search_score=search_score, regret=regret, info=info)
-        tuning.log.record("ideal", name, "arm check", f"ideal after the coordinated check: kp {gains.kp:.4g} kd {gains.kd:.4g}; regret {regret:.3g}", gains=gains,
-                          data={"search_cost": search_cost, "regret": regret, "stepped": index[name], "resolved": resolved})  # fmt: skip
+        words = f"ungraded: {ideal.ungraded}" if ideal.ungraded else f"ideal after the coordinated check: kp {gains.kp:.4g} kd {gains.kd:.4g}; regret {regret:.3g}"
+        tuning.log.record("ideal", name, "arm check", words, gains=gains,
+                          data={"search_cost": search_cost, "regret": regret, "ungraded": ideal.ungraded, "stepped": index[name], "resolved": resolved})  # fmt: skip
     tuning.ideal = ideals

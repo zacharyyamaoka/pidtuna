@@ -45,8 +45,8 @@ def _finish(tuning, robot, out: Path, log: Tee, *, title: str) -> dict:
         log(f"  held-out after:  stop p90 {after.stop_p90_mrad:.3g} mrad, tracking {after.tracking_rms_mrad:.3g} mrad")
         ideal = (tuning.ideal or {}).get(name)
         if ideal is not None:
-            log(f"  oracle: search ideal kp {ideal.search.kp:.4g} kd {ideal.search.kd:.4g}, regret {ideal.regret:.3g}"
-                + (f"; closed form kp {ideal.closed_form.kp:.4g} kd {ideal.closed_form.kd:.4g}" if ideal.closed_form is not None else ""))
+            graded = f"ungraded, {ideal.ungraded}" if ideal.ungraded else f"search ideal kp {ideal.search.kp:.4g} kd {ideal.search.kd:.4g}, regret {ideal.regret:.3g}"
+            log(f"  oracle: {graded}" + (f"; closed form kp {ideal.closed_form.kp:.4g} kd {ideal.closed_form.kd:.4g}" if ideal.closed_form is not None else ""))
     for note in tuning.notes:
         log(f"  note: {note}")
     log(f"  -> {out / 'gains.json'}, {out / 'log'}, {out / 'report.html'}")

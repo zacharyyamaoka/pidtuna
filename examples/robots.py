@@ -31,7 +31,8 @@ start from that description and the nominal feed-forward; ``tune`` / ``tune_arm`
                                                   # best regret of the closed form and its +-20 % corners on the oracle's tapes
             "search": {"kp", "kd", "cost", "gain_margin"},               # the best admissible PD the brute-force grid found; its gain
                                                   # margin on the true loop model (the closed form holds objective.gain_margin = 2)
-            "regret": float,                      # tuned cost / search cost - 1
+            "regret": float,                      # tuned cost / search cost - 1 (null when ungraded)
+            "ungraded": str | null,               # why there is no regret (the search found no admissible candidate), in words
             "closed_form_error": {"kp", "kd"},    # tuned / closed form - 1
             "checks": {"regret": bool, "closed_form": bool | null},
             "pass": bool}]}]}
@@ -445,7 +446,7 @@ def grade(morphology, tuning) -> dict:
                                                         "regret": None if closed_cost is None or not ideal.search_cost else closed_cost / ideal.search_cost - 1.0,
                                                         "box": closed_form_box(morphology, tuning, name, ideal) if morphology.exact_closed_form else None},
             "search": {"kp": ideal.search.kp, "kd": ideal.search.kd, "cost": _finite(ideal.search_cost), "gain_margin": _search_margin(plant, servo, ideal.search)},
-            "regret": _finite(ideal.regret), "closed_form_error": error, "checks": {"regret": regret_ok, "closed_form": closed_ok}, "pass": passed,
+            "regret": _finite(ideal.regret), "ungraded": ideal.ungraded, "closed_form_error": error, "checks": {"regret": regret_ok, "closed_form": closed_ok}, "pass": passed,
         })  # fmt: skip
     wrong = max(max(ratio, 1.0 / ratio) for ratio in morphology.inertia_ratio.values()) >= MIN_WRONGNESS
     return {"robot": morphology.name, "title": morphology.title, "dof": morphology.dof, "description_seed": morphology.description_seed, "unit": morphology.unit,

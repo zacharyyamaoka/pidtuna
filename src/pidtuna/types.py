@@ -438,6 +438,10 @@ class IdealResult:
     would give (None when the truth has no closed form); ``closed_form_cost`` its cost where the guard lets it play. ``search``: the best
     admissible PD a brute-force search found on the true plant under the same feed-forward, gates and tapes. Costs are against the
     as-found gains on those tapes; ``regret`` = tuned_cost / search_cost - 1.
+
+    ``ungraded``: why there is no regret, in words (None when there is one). WHY: a search with no admissible candidate (a guard whose kd
+    cannot reach the damping band) has no ideal to grade against; ``regret`` and ``search_cost`` are then NaN, and every report prints
+    this reason instead of "nan".
     """
 
     closed_form: Gains | None
@@ -449,6 +453,7 @@ class IdealResult:
     search_score: Score | None = None
     candidates: int = 0
     info: Mapping[str, Any] = field(default_factory=dict)
+    ungraded: str | None = None
 
 
 @dataclass

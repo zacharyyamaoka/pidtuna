@@ -299,8 +299,11 @@ def _joint_section(log: TuningLog, joint: str, events: list[TuningEvent], axis: 
                                "held-out tapes, the whole arm moving" if arm_after is not None else "held-out tapes"))
     ideal = next((event for event in events if event.stage == "ideal" and event.kind == "result"), None)
     if ideal is not None:
-        regret = ideal.data.get("regret")
-        cards.append(_card("regret vs the search ideal", _e(_fmt(regret, 3)), f"search ideal kp {units.kp(ideal.gains.kp)}, kd {units.kd(ideal.gains.kd)}"))
+        regret, ungraded = ideal.data.get("regret"), ideal.data.get("ungraded")
+        if ungraded:
+            cards.append(_card("regret vs the search ideal", "ungraded", _e(ungraded)))
+        else:
+            cards.append(_card("regret vs the search ideal", _e(_fmt(regret, 3)), f"search ideal kp {units.kp(ideal.gains.kp)}, kd {units.kd(ideal.gains.kd)}"))
     out.append(f'<div class="cards">{"".join(cards)}</div>')
 
     notes = [event.label for event in events if event.stage == "tune" and event.kind == "note"]
@@ -445,10 +448,15 @@ def _joint_section(log: TuningLog, joint: str, events: list[TuningEvent], axis: 
         if closed is not None:
             rows.append((["closed form (true model)", units.kp(closed.gains.kp), units.kd(closed.gains.kd), _e(_fmt(ideal.data.get("closed_form_cost"))),
                           _e(units.text(closed.label)) + ("" if closed.data.get("inside_guard") else " · outside this session's gain guard")], ""))  # fmt: skip
-        rows.append((["search ideal", units.kp(ideal.gains.kp), units.kd(ideal.gains.kd), _e(_fmt(ideal.data.get("search_cost"))),
-                      f"best of {ideal.data.get('candidates')} candidates under the same gates and feed-forward"], "picked"))  # fmt: skip
+        ungraded = ideal.data.get("ungraded")
+        if ungraded:
+            rows.append((["search ideal", "-", "-", "-", _e(ungraded)], ""))
+        else:
+            rows.append((["search ideal", units.kp(ideal.gains.kp), units.kd(ideal.gains.kd), _e(_fmt(ideal.data.get("search_cost"))),
+                          f"best of {ideal.data.get('candidates')} candidates under the same gates and feed-forward"], "picked"))  # fmt: skip
         if tuned is not None:
-            rows.append((["tuned", units.kp(tuned.kp), units.kd(tuned.kd), _e(_fmt(ideal.data.get("tuned_cost"))), f"regret {_fmt(ideal.data.get('regret'))}"], ""))
+            rows.append((["tuned", units.kp(tuned.kp), units.kd(tuned.kd), _e(_fmt(ideal.data.get("tuned_cost"))),
+                          "regret: ungraded" if ungraded else f"regret {_fmt(ideal.data.get('regret'))}"], ""))
         out.append(_table(["gains", "kp", "kd", "cost (vs as found)", ""], rows))
     return "\n".join(out)
 
