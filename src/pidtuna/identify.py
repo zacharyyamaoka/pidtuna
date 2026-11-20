@@ -98,7 +98,17 @@ def rows_of(
     """Stacked (regressor, torque) over every moving, unsaturated, in-tape row; the feed-forward is part of the torque. ``spring_origin``:
     append a position column (q - origin), the spring term (None: none)."""
 
-    blocks, torques = [], []
+    matrix, torque, _ = _rows_with_position(traces, band_rad_s=band_rad_s, sample_phase=sample_phase, torque_delay_s=torque_delay_s,
+                                            linear=linear, spring_origin=spring_origin)  # fmt: skip
+    return matrix, torque
+
+
+def _rows_with_position(
+    traces: Iterable[Trace], *, band_rad_s: float, sample_phase: float, torque_delay_s: float, linear: bool, spring_origin: float | None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``rows_of`` plus each row's position (the interval's midpoint, as the regressor uses it)."""
+
+    blocks, torques, positions = [], [], []
     for trace in traces:
         window = trace.window()
         if len(window.t) < 8:
@@ -124,9 +134,63 @@ def rows_of(
             block = np.column_stack([block, q_mid[keep] - spring_origin])
         blocks.append(block)
         torques.append(torque[keep])
+        positions.append(q_mid[keep])
     if not blocks:
-        return np.zeros((0, len(TERMS) + (spring_origin is not None))), np.zeros(0)
-    return np.vstack(blocks), np.concatenate(torques)
+        return np.zeros((0, len(TERMS) + (spring_origin is not None))), np.zeros(0), np.zeros(0)
+    return np.vstack(blocks), np.concatenate(torques), np.concatenate(positions)
+
+
+PASS_BINS = 10  # position bins over the passes' span
+PASS_MIN_ROWS = 3  # rows each way a bin needs to be paired
+PASS_MIN_BINS = 4  # paired bins the gravity fit needs
+PASS_MIN_SPAN = 0.5  # share of the passes' span the paired bins must cover
+
+
+def gravity_from_passes(
+    traces: Iterable[Trace], model: PlantModel, *, band_rad_s: float = 0.01, sample_phase: float = 0.5, torque_delay_s: float = 0.0,
+    spring_origin: float | None = None,
+) -> PlantModel:
+    """``model`` with its gravity terms read from the up and down passes over the same positions, its inertia, viscous and spring kept.
+
+    WHY (the lever under a wrong description): with an inertia feed-forward the joint tracks its tapes closely, so on the chirp and the
+    moves alike its acceleration runs nearly collinear with its position; the joint-wide fit then traded inertia against gravity's slope
+    and read 4.33 N.m for a 4.0 N.m lever (+4.5 % at the edge of the reach), and the linear-range budget, a small difference
+    (cap - gravity - Coulomb), lost 40 %. On a pass up and a pass down through the same bin Coulomb flips sign and cancels in the mean;
+    what is left after J qdd and b qd is gravity at that position, measured, not extrapolated. Only the gentler half of the rows (|qdd|
+    at most its median) counts, so the inertia's own error leaks in least. The chirp, which plays around the origin, is left out.
+    Too few paired bins, or bins over too little of the span: ``model`` unchanged.
+    """
+
+    moves = [trace for trace in traces if trace.tape.kind != "chirp"]
+    matrix, torque, q = _rows_with_position(moves, band_rad_s=band_rad_s, sample_phase=sample_phase, torque_delay_s=torque_delay_s,
+                                            linear=model.linear, spring_origin=spring_origin)  # fmt: skip
+    if len(torque) < PASS_BINS * 2 * PASS_MIN_ROWS:
+        return model
+    qdd, qd = matrix[:, 0], matrix[:, 1]
+    net = torque - model.inertia_kg_m2 * qdd - model.viscous_nm_s_rad * qd
+    if spring_origin is not None:
+        net = net - model.stiffness_nm_rad * (q - spring_origin)
+    gentle = np.abs(qdd) <= np.median(np.abs(qdd))
+    edges = np.linspace(q.min(), q.max(), PASS_BINS + 1)
+    centres, values, weights = [], [], []
+    for low, high in zip(edges[:-1], edges[1:]):
+        inside = gentle & (q >= low) & (q <= high)
+        up, down = inside & (qd > 0), inside & (qd < 0)
+        if up.sum() >= PASS_MIN_ROWS and down.sum() >= PASS_MIN_ROWS:
+            centres.append(0.5 * (q[up].mean() + q[down].mean()))
+            values.append(0.5 * (net[up].mean() + net[down].mean()))
+            weights.append(min(up.sum(), down.sum()))
+    span = q.max() - q.min()
+    if len(centres) < PASS_MIN_BINS or span <= 0 or (max(centres) - min(centres)) < PASS_MIN_SPAN * span:
+        return model
+    root = np.sqrt(np.asarray(weights, float))
+    values = np.asarray(values) * root
+    if model.linear:
+        g_sin, g_cos = 0.0, float(np.sum(values * root) / np.sum(root * root))
+    else:
+        basis = np.column_stack([np.sin(centres), np.cos(centres)]) * root[:, None]
+        g_sin, g_cos = (float(value) for value in np.linalg.lstsq(basis, values, rcond=None)[0])
+    return replace(model, gravity_sin_nm=g_sin, gravity_cos_nm=g_cos, source=f"{model.source}; gravity from paired passes ({len(centres)} bins)")
 
 
 def _solve(matrix: np.ndarray, torque: np.ndarray, columns: Sequence[int]) -> tuple[np.ndarray, float, float]:

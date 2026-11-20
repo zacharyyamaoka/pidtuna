@@ -109,3 +109,27 @@ def test_the_gallery_grades_exactly_as_the_acceptance_test_does(monkeypatch):
     assert graded(1.19, 0.81, 0.149)
     assert not graded(1.0, 1.0, 0.151)
     assert not graded(1.21, 1.0, 0.0) and not graded(1.0, 0.79, 0.0)
+
+
+def test_gravity_over_the_reach_is_read_from_paired_passes_not_extrapolated():
+    """The lever under description seed 1: the joint-wide least squares read gravity 4.33 N.m (truth 4.0) because an inertia
+    feed-forward makes the tracked motion's acceleration and position collinear, and the linear-range budget lost 40 % to it. The
+    up and down passes over the same positions cancel Coulomb; their mean, inertia and viscous removed, is gravity at those positions."""
+
+    from pidtuna import tapes
+    from pidtuna.identify import gravity_from_passes, identify
+    from pidtuna.types import Controller
+
+    lever = case("lever", description_seed=1)
+    traces = [lever.plant.run(tape, Controller(lever.servo.gains, lever.feedforward)) for tape in tapes.identification(lever.servo)]
+    fitted = identify(traces, sample_phase=0.0)
+    origin, reach = lever.servo.envelope.origin_rad, 0.95 * lever.servo.envelope.travel_rad
+
+    def worst(model) -> float:
+        return max(abs(model.gravity_sin_nm * math.sin(q) + model.gravity_cos_nm * math.cos(q)) for q in (origin - reach, origin + reach))
+
+    truth = worst(lever.plant.truth)
+    assert worst(fitted) / truth - 1 > 0.03  # the bias this fixes (the joint-wide fit, unchanged)
+    passes = gravity_from_passes(traces, fitted, sample_phase=0.0)
+    assert abs(worst(passes) / truth - 1) < 0.02
+    assert passes.inertia_kg_m2 == fitted.inertia_kg_m2 and "gravity from paired passes" in passes.source

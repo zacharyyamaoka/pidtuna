@@ -34,7 +34,7 @@ from typing import Any
 from . import gains as gainlib
 from . import tapes
 from .analytic import LoopModel, linear_range_budget, linear_range_wn
-from .identify import calibrate_delay, identify
+from .identify import calibrate_delay, gravity_from_passes, identify
 from .identify import structural_mode as identify_mode
 from .log import Observer, TuningLog
 from .plant import run_many
@@ -488,6 +488,15 @@ def tune(
         total = probe_gains.kp / start_gains.kp
         model, ident_traces, ident_gains = replace(softer, source=f"{softer.source}, at {total:.2g}x {start_name} gains"), softer_traces, probe_gains
         model_event(f"identified at {total:.2g}x {start_name} gains")
+    if not model.source.startswith("prior") and "gravity dropped" not in model.source:
+        # WHY (the lever under a wrong description): the joint-wide fit extrapolated gravity's slope, which trades against inertia when the tracked motion's
+        # acceleration runs collinear with its position; the linear-range ceiling below needs gravity at the edge of the reach, so read
+        # it from the passes over those positions (identify.gravity_from_passes)
+        passes = gravity_from_passes(ident_traces, model, sample_phase=sample_phase, torque_delay_s=delay, spring_origin=spring.get("spring_origin"))
+        if passes is not model:
+            log(f"  gravity from paired passes: sin {passes.gravity_sin_nm:.3g} cos {passes.gravity_cos_nm:.3g} N.m (the fit read {model.gravity_sin_nm:.3g} / {model.gravity_cos_nm:.3g})")
+            model = passes
+            model_event("gravity read from paired passes")
     structural_hz, structural_source = None, None
     if servo.structural_hz:
         # WHY measure the mode (round 3, the conveyor): the sim's motor-side friction hid the belt's 17.4 Hz mode from every hold the sweep
