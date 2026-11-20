@@ -53,9 +53,11 @@ MAX_IDENT_WN_DT = 0.5
 # came back +9 % and -3 % at the softest probe the guard allows, its viscous 2x - the gain margin moves with J one for one, the damping
 # with b and sqrt(J). Held exactly on the identified model, the delivered gains broke the gain margin by 9-14 % and the band's floor by
 # 7 % on the truth. So the tune holds the gain margin with GAIN_MARGIN_SPARE to spare and keeps the damping inside the objective's band
-# shrunk by DAMPING_SPARE at each edge; the oracle and the search keep the band and margin exactly as the caller set them
+# shrunk by DAMPING_SPARE at each edge. Each spare is bandwidth given away, but at 5 % / 3 % ten of 26 fingers still broke the gain
+# margin by 5-11 % on the truth. The oracle and the search keep the band and margin exactly as the caller set them
 GAIN_MARGIN_SPARE = 0.10
 DAMPING_SPARE = 0.05
+MIN_TRUSTED_ROWS = 300  # fewer moving rows than this at the as-found gains: identify again at the analytic seed's, when there is one
 IDENT_SOFTENINGS = 2  # at most this many softer re-identifications
 DELAY_KD_SCALES = (0.6, 1.6)  # the same chirp at a 2.7x kd ratio: a clean test of the state/torque delay
 STOP_FLOOR_MRAD = 0.05
@@ -469,10 +471,14 @@ def tune(
     if seed is not None:
         record.record("analytic", name, "seed", "analytic seed (in the guard, the board's spelling)", gains=seed)
     ident_gains = baseline.gains
-    if seed is not None and model.source.startswith("prior"):
+    barely = not model.source.startswith("prior") and model.rows < MIN_TRUSTED_ROWS
+    if seed is not None and (model.source.startswith("prior") or barely):
         # WHY (the simulated hands): factory gains inside the friction band never move a finger, so the excitation gives no
-        # rows and the fit falls back to priors; the analytic seed's gains do move it - identify there instead
-        log(f"  identification refused at the as-found gains ({model.source}); identify again at the analytic seed's gains")
+        # rows and the fit falls back to priors; the analytic seed's gains do move it - identify there instead. The same when the
+        # as-found gains barely moved it: a finger fitted on 93 rows (gravity dropped, not excited) read J 31 % light and came back
+        # at 40 % of the closed form's kp
+        why = model.source if not barely else f"only {model.rows} moving rows"
+        log(f"  identification refused at the as-found gains ({why}); identify again at the analytic seed's gains")
         at_seed = Controller(seed, ff, label="identification at the analytic seed")
         ident_traces = run_many(plant, [(tape, at_seed) for tape in ident_tapes])
         record.record("identify", name, "run", at_seed.label, gains=seed, tapes=ident_tapes, traces=ident_traces)
@@ -550,7 +556,7 @@ def tune(
     record.record("refine", name, "reference", "as found on the evaluation tapes", gains=baseline.gains, tapes=eval_tapes, score=reference,
                   gates={"ringing_mrad": ringing_mrad, "chatter_nm": chatter_nm}, data={"wn": wn_found, "zeta": zeta_found, "cost": cost(reference, reference, objective)},
                   traces=reference_traces[: len(eval_tapes)])  # fmt: skip
-    if model.gravity_reach_nm is not None:
+    if "gravity from paired passes" in model.source:
         # WHY the evaluation tapes too (the five-bar): the identification tapes stop at 80 % of the travel, and a closed chain's gravity
         # climbs past them - carried out from the identification bins, the five-bar's j2 read 5.8 N.m where the chain holds 6.7 at the
         # reach. The as-found run on the evaluation tapes goes to the reach itself; its passes pair up with the identification's
@@ -558,7 +564,7 @@ def tune(
         wider = gravity_from_passes(list(ident_traces) + list(reference_traces), model, sample_phase=sample_phase, torque_delay_s=delay,
                                     spring_origin=spring.get("spring_origin"), reach=(home - reach, home + reach))  # fmt: skip
         if wider is not model and wider.gravity_reach_nm is not None:
-            log(f"  gravity held over the reach: {wider.gravity_reach_nm:.3g} (the identification tapes alone: {model.gravity_reach_nm:.3g})")
+            log(f"  gravity held over the reach, measured: {wider.gravity_reach_nm:.3g} (more than the fit says)")
             model = replace(model, gravity_reach_nm=wider.gravity_reach_nm)
 
     log(f"{name}: bandwidth sweep at zeta {objective.damping_ratio}")

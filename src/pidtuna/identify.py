@@ -144,6 +144,7 @@ PASS_BINS = 10  # position bins over the passes' span
 PASS_MIN_ROWS = 3  # rows each way a bin needs to be paired
 PASS_MIN_BINS = 4  # paired bins the gravity fit needs
 PASS_MIN_SPAN = 0.5  # share of the passes' span the paired bins must cover
+MEASURED_GRAVITY_NOISE = 0.02  # a measured gravity over the reach this close to the fit's is not used
 
 
 def gravity_from_passes(
@@ -205,6 +206,11 @@ def gravity_from_passes(
         residual = y - fit(x)
         ends = [fit(reach[0]) + residual[:2].mean(), fit(reach[1]) + residual[-2:].mean()]
         measured = float(max(np.max(np.abs(y)), *(abs(end) for end in ends)))
+        span = np.linspace(reach[0], reach[1], 201)
+        fitted = float(np.max(np.abs(fit(span))))
+        # within MEASURED_GRAVITY_NOISE of the fit is the bins' own noise (the lever: +0.5 %, and its budget is a small difference):
+        # the measurement overrides the fit only where the fit really falls short (the five-bar: 13 %)
+        measured = measured if measured > (1.0 + MEASURED_GRAVITY_NOISE) * fitted else None
     return replace(model, gravity_sin_nm=g_sin, gravity_cos_nm=g_cos, gravity_reach_nm=measured,
                    source=f"{model.source}; gravity from paired passes ({len(centres)} bins)")
 
