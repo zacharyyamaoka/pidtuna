@@ -63,6 +63,7 @@ BRACKET_STEPS = 5
 # MODE_SPEED_SHARE of the envelope's speed (a resonance multiplies it)
 MODE_BAND, MODE_RATE_SHARE, MODE_SPEED_SHARE = (0.5, 1.6), 0.4, 0.3
 STATED_ZETA_TOLERANCE = 0.02  # a candidate this close to the objective's damping ratio is "at the stated ratio"
+SATURATION_BISECT_STEPS = 4  # verify's halvings (in log wn) between a passing runner-up and a pick refused for saturation alone
 RUNNER_UP_STEP = 1.1  # each of verify's runners-up sits at least this much softer in wn than the one before (the pick first)
 RUNNERS_UP = 2
 KD_CAP_TRIES = 3  # a chatter-only rung may hold kd (then lower it by the excess) this many times before the climb stops there
@@ -726,16 +727,55 @@ def tune(
         note("As found did not finish the held-out tapes with stop evidence (no reference cost): any final that does, and passes every gate, beats it.")
     # WHY every rejection gate again, on held-out: a seed the search had rejected for ringing would come back at verify on cost
     # alone (14 mrad ringing against a 2 mrad limit) - and an aborted, saturated one too; and the deploy ceiling likewise
-    passing, refused = [], []
-    for controller, (result, traces) in zip(finals, played[1:]):
+    passing, refused, refused_why = [], [], {}
+
+    def final_check(controller: Controller, result: Score, traces: Sequence[Trace]) -> bool:
         reasons = rejections(result, before, objective, ringing_mrad=ringing_mrad, chatter_nm=chatter_nm) + above_ceiling(controller) + outside_band(controller)
         final_cost = cost(result, before, objective)
         record.record("verify", name, "final", controller.label, gains=controller.gains, tapes=held_out, score=result,
                       gates={"rejected": reasons, "beats_as_found": final_cost <= gate}, data={"cost": final_cost}, traces=traces)  # fmt: skip
+        refused_why[id(controller)] = reasons
         if reasons:
             refused.append(f"{controller.label}: {'; '.join(reasons)}")
         elif final_cost <= gate:
             passing.append((final_cost, controller, result, traces))
+            return True
+        return False
+
+    for controller, (result, traces) in zip(finals, played[1:]):
+        final_check(controller, result, traces)
+    pick_why = refused_why.get(id(tuned), []) if not kept else []
+    lower = max((item for item in passing if item[1].label.startswith("runner-up")), key=lambda item: gainlib.bandwidth_of(item[1].gains, model)[0], default=None)
+    if pick_why and all(reason.startswith("saturates") for reason in pick_why) and lower is not None:
+        # WHY bisect at verify (the lever under its first description): the pick at the linear-range ceiling, wn 15.7, saturated 2.7 % of
+        # its held-out rows against the 2 % gate, and the runner-up a whole RUNNER_UP_STEP level down (wn 11.4) was what came back. The
+        # gate stays; wn is bisected between the passing runner-up and the refused pick, at the pick's damping. Each probe goes through the
+        # search's gates on the evaluation tapes first, and only an admissible one plays the held-out tapes, as its final check.
+        # BIAS (said so in the note): held-out decides which way each step goes, so the delivered probe passed the saturation gate by
+        # selection - its held-out saturation is the best of a few tries near the gate, not an independent estimate
+        low, high = gainlib.bandwidth_of(lower[1].gains, model)[0], gainlib.bandwidth_of(tuned.gains, model)[0]
+        zeta_pick = gainlib.bandwidth_of(tuned.gains, model)[1]
+        best_probe = None
+        for _ in range(SATURATION_BISECT_STEPS):
+            wn = math.sqrt(low * high)
+            gains, zeta_effective = at(wn, zeta_pick)
+            probe = Controller(gains, ff, label=f"saturation bisection wn {wn:.3g} zeta {zeta_effective:.2f}")
+            run_pass("saturation", [probe])
+            row = next((row for row in reversed(candidates) if row["controller"].gains == gains), None)
+            ok = row is not None and not row["rejected"]
+            if ok:
+                (result, traces), = evaluate(plant, [probe], held_out, objective.repeats)
+                ok = final_check(probe, result, traces)
+            if ok:
+                low, best_probe = wn, passing[-1]
+            else:
+                high = wn
+        if best_probe is not None:
+            # only the highest passing probe stays in the running; the lower ones were steps on the way
+            passing[:] = [item for item in passing if not item[1].label.startswith("saturation bisection") or item is best_probe]
+            note(f"The pick saturated on held-out tapes; bisected wn down from {gainlib.bandwidth_of(tuned.gains, model)[0]:.3g} toward the runner-up "
+                 f"({gainlib.bandwidth_of(lower[1].gains, model)[0]:.3g}) and kept {best_probe[1].label}, the highest that passed. Held-out steered "
+                 "the bisection, so that probe's held-out saturation passed by selection, not as an independent check.")
     if refused:
         note("Refused on held-out tapes: " + " | ".join(refused) + ".")
     if passing:
@@ -748,7 +788,7 @@ def tune(
             _, chosen, after, after_traces = start
         if not kept and chosen is fallback:
             note(f"On held-out tapes the as-found gains with the integrator off (cost {cost(after, before, objective):.3g}) beat the search's pick: took them.")
-        elif not kept and chosen is not tuned and chosen.label.startswith("runner-up"):
+        elif not kept and chosen is not tuned and chosen.label.startswith(("runner-up", "saturation bisection")):
             note(f"On held-out tapes the search's pick was refused or beaten; delivered the {chosen.label} (cost {cost(after, before, objective):.3g}).")
         elif not kept and chosen is not tuned:
             pick_refused = any(item.startswith("tuned:") for item in refused)

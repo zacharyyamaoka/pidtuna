@@ -543,3 +543,28 @@ def test_no_refine_candidate_outside_the_band_is_admissible():
     outside = [event for event in rows if not low - 1e-3 <= event.data["zeta"] <= high + 1e-3]
     assert outside, "the premise: the clipped grid offers points outside the band"
     assert all(any("outside the objective's band" in reason for reason in event.gates["rejected"]) for event in outside)
+
+
+def test_a_pick_refused_on_held_out_for_saturation_alone_is_bisected_down_toward_the_runner_up():
+    """The lever under description seed 0, held-out seed 2: the pick at the linear-range ceiling (wn 15.7) saturates 2.1 % of its held-out
+    rows against the 2 % gate, and verify used to fall a whole level to the runner-up at wn 11.4. It bisects wn between the two instead -
+    each probe through the search's gates on the evaluation tapes first, held-out only as its final check - and delivers the highest wn
+    that passes."""
+
+    from pidtuna.plants.morphologies import case
+
+    lever = case("lever", description_seed=0)
+    tuning = tune(lever.servo, lever.plant, lever.objective, feedforward=lever.feedforward, seed=lever.seed, oracle=False, held_out_seed=2)
+    finals = tuning.log.find(stage="verify", kind="final")
+    pick = next(event for event in finals if event.label == "tuned")
+    assert pick.gates["rejected"] and all(reason.startswith("saturates") for reason in pick.gates["rejected"])
+    model = tuning.models["lever"]
+    wn_of = lambda gains: math.sqrt(gains.kp / model.inertia_kg_m2)  # noqa: E731 (the identified model carries no stiffness)
+    runner_up = max((event for event in finals if event.label.startswith("runner-up") and not event.gates["rejected"]), key=lambda event: wn_of(event.gains))
+    probes = [event for event in finals if event.label.startswith("saturation bisection")]
+    assert probes and all(wn_of(runner_up.gains) < wn_of(event.gains) < wn_of(pick.gains) for event in probes)
+    passed = [event for event in probes if not event.gates["rejected"] and event.gates["beats_as_found"]]
+    assert passed
+    delivered = tuning.gains["lever"]
+    assert delivered == max(passed, key=lambda event: wn_of(event.gains)).gains
+    assert wn_of(delivered) > 1.1 * wn_of(runner_up.gains)
