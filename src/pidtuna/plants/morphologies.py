@@ -156,7 +156,7 @@ def described_single(name: str, truth: Any, servo: Servo, description_seed: int)
                        coulomb_nm=truth.coulomb_nm * factors["friction"], gravity_sin_nm=truth.gravity_sin_nm * factors["gravity"],
                        gravity_cos_nm=truth.gravity_cos_nm * factors["gravity"], linear=truth.linear, source=f"description (seed {description_seed})")  # fmt: skip
     # the spring-like term the description predicts at the origin: its spring and its gravity's slope there (what the closed form subtracts)
-    # the gearbox's datasheet backlash is the description's too (the dead band is a catalogue figure, not a load it misjudges)
+    # the gearbox's datasheet backlash is the description's too (the dead band is a catalogue figure, not a load it gets wrong)
     return replace(model, stiffness_nm_rad=truth.spring_nm_rad * factors["spring"] + model.gravity_stiffness_at(origin),
                    backlash_rad=getattr(truth, "backlash_rad", 0.0)), factors
 
