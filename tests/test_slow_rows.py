@@ -104,3 +104,16 @@ def test_a_pooled_inertia_outside_every_tape_alone_becomes_an_interval():
     assert inertia_interval(1.2, [0.9, 1.0]) == pytest.approx((0.95, 1.2))  # heavier than every tape alone
     assert inertia_interval(1.152, [0.99, 1.01, 1.63]) == (1.152, 1.152)  # inside their range: a point
     assert inertia_interval(0.9, [1.0]) == (0.9, 0.9)  # one tape is no evidence against the pool
+
+
+def test_a_pooled_inertia_a_hair_outside_its_tapes_stays_a_point():
+    """five_bar seed 0 J2 and hand_3 seed 1 f0_j0 (round 7's near misses): their pools sat 2.5 % and 2.1 % outside the tapes' own fits - fit
+    noise, not the 12-52 % pooling bias the interval is for - and the interval they got refused every candidate at the band's top
+    damping and held the gain margin a step lighter: regret 0.139 -> 0.161 and 0.051 -> 0.154. Within INTERVAL_MIN_GAP of the nearest
+    tape the pool stays a point."""
+
+    from pidtuna.identify import inertia_interval
+
+    assert inertia_interval(0.1228, [0.1052, 0.1198, 0.1136]) == (0.1228, 0.1228)
+    assert inertia_interval(0.0003002, [0.0002906, 0.000294]) == (0.0003002, 0.0003002)
+    assert inertia_interval(0.724, [1.10, 1.04, 0.905]) == pytest.approx((0.724, 1.04))  # a real gap still opens the interval

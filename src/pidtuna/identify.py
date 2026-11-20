@@ -140,6 +140,9 @@ def _rows_with_position(
     return np.vstack(blocks), np.concatenate(torques), np.concatenate(positions)
 
 
+INTERVAL_MIN_GAP = 0.05  # a pool within this share of its nearest tape's own fit is inside the tapes' range
+
+
 def inertia_interval(pooled: float, per_tape: Sequence[float]) -> tuple[float, float]:
     """(light, heavy) ends of what the inertia may be, from a joint-wide fit and each identification tape's own: the pooled value at both
     ends, unless it lies outside the range of the tapes' own fits (two at least) - then the interval runs from the pool to their median.
@@ -152,7 +155,9 @@ def inertia_interval(pooled: float, per_tape: Sequence[float]) -> tuple[float, f
     """
 
     fits = sorted(value for value in per_tape if value is not None and value > 0)
-    if len(fits) < 2 or fits[0] <= pooled <= fits[-1]:
+    # WHY a minimum gap (five_bar J2, hand_3 f0_j0): pools 2.5 % and 2.1 % outside their tapes are fit noise, and the interval they got
+    # cost regret 0.139 -> 0.161 and 0.051 -> 0.154; the pooling bias it exists for was 12-52 %
+    if len(fits) < 2 or fits[0] * (1.0 - INTERVAL_MIN_GAP) <= pooled <= fits[-1] * (1.0 + INTERVAL_MIN_GAP):
         return pooled, pooled
     median = float(np.median(fits))
     return min(pooled, median), max(pooled, median)
