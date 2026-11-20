@@ -34,7 +34,7 @@ from typing import Any
 from . import gains as gainlib
 from . import tapes
 from .analytic import TAPE_REACH, LoopModel, limits, linear_range_budget, linear_range_wn, max_bandwidth
-from .identify import calibrate_delay, gravity_from_passes, identify
+from .identify import calibrate_delay, gravity_from_passes, identify, inertia_interval
 from .identify import structural_mode as identify_mode
 from .log import Observer, TuningLog
 from .plant import run_many
@@ -512,6 +512,23 @@ def tune(
         total = probe_gains.kp / start_gains.kp
         model, ident_traces, ident_gains = replace(softer, source=f"{softer.source}, at {total:.2g}x {start_name} gains"), softer_traces, probe_gains
         model_event(f"identified at {total:.2g}x {start_name} gains")
+    inertia_low = inertia_high = None
+    if model.source.startswith("identified"):
+        # each identification tape alone, against the pooled fit (identify.pooled_inertia): a pool lighter than every tape is not trusted
+        def alone(trace: Trace) -> float | None:
+            try:
+                fit = identify([trace], sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear, intervals=False, **spring)
+            except ValueError:
+                return None
+            return fit.inertia_kg_m2 if fit.source.startswith("identified") else None
+
+        per_tape = [alone(trace) for trace in ident_traces]
+        inertia_low, inertia_high = inertia_interval(model.inertia_kg_m2, per_tape)
+        if (inertia_low, inertia_high) != (model.inertia_kg_m2, model.inertia_kg_m2):
+            log(f"  J {model.inertia_kg_m2:.4g} pooled lies outside every tape alone ({', '.join(f'{value:.4g}' for value in per_tape if value)}): the rules hold over "
+                f"J {inertia_low:.4g}-{inertia_high:.4g}")
+            note(f"The pooled inertia ({model.inertia_kg_m2:.4g}) lies outside what each identification tape reads alone; the gain margin is held at "
+                 f"J {inertia_low:.4g} and the damping floor at J {inertia_high:.4g}.")
     if not model.source.startswith("prior") and "gravity dropped" not in model.source:
         # WHY (the lever under a wrong description): the joint-wide fit extrapolated gravity's slope, which trades against inertia when the tracked motion's
         # acceleration runs collinear with its position; the linear-range ceiling below needs gravity at the edge of the reach, so read
@@ -608,14 +625,41 @@ def tune(
     # and the search hold (gain margin with the loop's delay, current loop and filter; one encoder count; the structural mode; the linear
     # range), on what the tune identified; the board's configuration is stated, not identified (``Servo.loop``)
     stated_loop = None
+    wn_measured = wn_max  # the sweep's, the linear range's and the structural mode's ceiling: the same at every damping
+
+    def ceiling_at(zeta: float) -> float:
+        """The deploy ceiling at ``zeta``: the measured one, and the analytic bounds at that damping. WHY per damping (hand_6, f1_j0): the
+        gain margin allows a higher bandwidth at a lower damping - wn 306 at zeta 0.68 where 0.8 stops at 283 on the same model - and the
+        oracle's search sat there (zeta 0.70, kp 35 against the 26 delivered); one ceiling at the stated zeta capped every damping."""
+
+        if stated_loop is None:
+            return wn_measured
+        key = round(zeta, 4)
+        if key not in ceilings:
+            # held at the light end of the inertia (the gain margin's worse side): gains placed on the model at (wn, zeta) are, on a joint
+            # r = sqrt(J / J_light) times lighter in wn terms, at (r wn, r zeta)
+            ratio = math.sqrt(model.inertia_kg_m2 / light().inertia_kg_m2)
+            bound = max_bandwidth(light(), stated_loop, zeta=zeta * ratio, margin=objective.gain_margin * (1.0 + GAIN_MARGIN_SPARE))[0] / ratio
+            ceilings[key] = min(wn_measured, bound)
+        return ceilings[key]
+
+    def light() -> PlantModel:
+        return model if inertia_low is None else replace(model, inertia_kg_m2=inertia_low)
+
+    def heavy() -> PlantModel:
+        return model if inertia_high is None else replace(model, inertia_kg_m2=inertia_high)
+
+    ceilings: dict[float, float] = {}
+
     if servo.loop is not None:
         stated_loop = replace(servo.loop, torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin,
                               backlash_rad=backlash, velocity_noise_rad_s=0.0, structural_hz=structural_hz or 0.0,
                               min_damping=objective.damping_band[0])  # fmt: skip
-        wn_rules, binding = max_bandwidth(model, stated_loop, zeta=objective.damping_ratio, margin=objective.gain_margin * (1.0 + GAIN_MARGIN_SPARE))
+        wn_rules = ceiling_at(objective.damping_ratio)
+        binding = max_bandwidth(light(), stated_loop, zeta=objective.damping_ratio, margin=objective.gain_margin * (1.0 + GAIN_MARGIN_SPARE))[1]
         if wn_rules < wn_max:
             wn_max = wn_rules
-            sweep_stop += f"; the {binding} bound on the identified loop binds first"
+            sweep_stop += f"; the {binding} bound on the identified loop binds first (at zeta {objective.damping_ratio:g}; each damping has its own)"
     log(f"  {sweep_stop}; deploy wn <= {wn_max:.3g} rad/s")
     record.record("sweep", name, "limit", f"{sweep_stop}; deploy wn <= {wn_max:.3g} rad/s",
                   data={"wn_onset": wn_onset, "wn_quiet": wn_quiet, "wn_max": wn_max, "wn_ceiling": ceiling, "noise_only": noise_only, "why": sweep_stop,
@@ -634,9 +678,10 @@ def tune(
         """WHY: the grid is clamped to the sweep's deploy ceiling, but an analytic seed is not - a seed from a description that said
         2x the true inertia came back at wn 162 over a measured ceiling of 115. Only as found is exempt."""
 
-        wn = gainlib.bandwidth_of(controller.gains, model)[0]
+        wn, zeta = gainlib.bandwidth_of(controller.gains, model)
         same_as_found = (controller.gains.kp, controller.gains.kd) == (baseline.gains.kp, baseline.gains.kd)
-        return [] if same_as_found or wn <= wn_max * (1.0 + 1e-6) else [f"above the sweep's deploy ceiling (wn {wn:.3g} > {wn_max:.3g} rad/s)"]
+        top = ceiling_at(zeta)  # the analytic bounds at this damping (outside_bounds holds them for these exact gains too)
+        return [] if same_as_found or wn <= top * (1.0 + 1e-6) else [f"above the sweep's deploy ceiling (wn {wn:.3g} > {top:.3g} rad/s at zeta {zeta:.2f})"]
 
     def run_pass(pass_name: str, controllers: list[Controller]) -> None:
         seen = {row["controller"].gains for row in candidates}
@@ -679,8 +724,9 @@ def tune(
         return gains, zeta_effective
 
     grid, clipped = [], False
-    for wn in levels:
-        for zeta in zetas:
+    for zeta in zetas:
+        top = ceiling_at(zeta)
+        for wn in sorted({round(min(max(level * top / wn_max, floor), top), 6) if level >= 0.6 * wn_max - 1e-9 else level for level in levels}):
             gains, zeta_effective = at(wn, zeta)
             clipped |= zeta_effective < zeta - 1e-3 and kd_cap is None
             if all(gains != controller.gains for controller in grid):
@@ -696,8 +742,13 @@ def tune(
 
         if (controller.gains.kp, controller.gains.kd) == (baseline.gains.kp, baseline.gains.kd):
             return []
+        # the floor at the heavy end of the inertia, the ceiling at the light end: each where the truth could fall past it
+        zeta_low, zeta_high = gainlib.bandwidth_of(controller.gains, heavy())[1], gainlib.bandwidth_of(controller.gains, light())[1]
         zeta = gainlib.bandwidth_of(controller.gains, model)[1]
-        return [] if band_low - 1e-3 <= zeta <= band_high + 1e-3 else [f"damping {zeta:.2f} outside the objective's band {objective.damping_band[0]:g}-{objective.damping_band[1]:g} less its {DAMPING_SPARE:.0%} spare ({band_low:.3g}-{band_high:.3g})"]
+        if band_low - 1e-3 <= zeta_low and zeta_high <= band_high + 1e-3:
+            return []
+        spread = f" (zeta {zeta_low:.2f}-{zeta_high:.2f} over the inertia's interval)" if (zeta_low, zeta_high) != (zeta, zeta) else ""
+        return [f"damping {zeta:.2f}{spread} outside the objective's band {objective.damping_band[0]:g}-{objective.damping_band[1]:g} less its {DAMPING_SPARE:.0%} spare ({band_low:.3g}-{band_high:.3g})"]
 
     def outside_bounds(controller: Controller) -> list[str]:
         """Every analytic bound but the damping (``outside_band`` holds that) on the identified model and the stated loop; as found exempt."""
@@ -706,7 +757,7 @@ def tune(
             return []
         # a hair under the gains: a grid point placed exactly on a bound (the deploy ceiling is that bound) must not fail it by rounding
         nudged = replace(controller.gains, kp=controller.gains.kp * (1 - 1e-6), kd=controller.gains.kd * (1 - 1e-6))
-        failed = [rule for rule, ok in limits(model, stated_loop, nudged, margin=objective.gain_margin * (1.0 + GAIN_MARGIN_SPARE), min_damping=band_low).items()
+        failed = [rule for rule, ok in limits(light(), stated_loop, nudged, margin=objective.gain_margin * (1.0 + GAIN_MARGIN_SPARE), min_damping=band_low).items()
                   if not ok and rule != "damping"]  # fmt: skip
         return [f"breaks the {', '.join(failed)} bound on the identified loop"] if failed else []
     if reachable < band_low - 1e-3:
@@ -885,7 +936,7 @@ def tune(
         wn_as_found=wn_found,
         zeta_as_found=zeta_found,
         wn_onset=wn_onset,
-        wn_max=wn_max,
+        wn_max=max([wn_max] + [ceiling_at(zeta) for zeta in zetas]),  # the arm check's ceiling: the highest any damping in the band allows
         kd_ceiling=kd_cap,
         linear_range_budget=kp_linear,
         structural_hz=structural_hz,

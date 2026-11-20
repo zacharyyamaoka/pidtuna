@@ -486,3 +486,23 @@ def test_a_finger_pushed_by_its_partner_is_not_backed_off_to_the_factory_gains()
     delivered = tuning.gains["f1_j1"]
     assert (delivered.kp, delivered.kd) != (servo.gains.kp, servo.gains.kd), "reverted to the factory gains"
     assert not any("f1_j1: coordinated motion" in note for note in tuning.notes), [note for note in tuning.notes if "f1_j1" in note]
+
+
+def test_a_gain_margin_bound_finger_reaches_its_lower_damping_ceiling():
+    """hand_6 under its first description, f1_j0 (regret 0.40): the gain-margin ceiling was computed at the stated zeta 0.8 (wn 283 on its
+    model) and capped every damping in the grid, but at the band's floor the same margin allows a higher bandwidth - where the oracle's
+    search sat (zeta 0.70, kp 35.4 against the delivered 26.2). Each damping now gets its own ceiling: the grid's lowest damping plays above
+    the stated damping's ceiling, and whatever is delivered still holds every rule on the truth within the admissibility slack."""
+
+    from pidtuna.arm import tune_arm
+    from pidtuna.oracle import rules_on_truth
+    from pidtuna.plants.morphologies import case
+
+    hand = case("hand_6", description_seed=0)
+    tuning = tune_arm(hand.arm_plant, hand.objective, feedforward=hand.feedforward, seeds=hand.seed, oracle=False)
+    servo, plant = hand.arm_plant.arm.joint("f1_j0"), hand.arm_plant.joint("f1_j0", holds={})
+    stated_ceiling = tuning.log.find(stage="sweep", kind="limit", joint="f1_j0")[-1].data["wn_max"]
+    grid = [event.data for event in tuning.log.find(stage="refine", kind="candidate", joint="f1_j0") if event.data.get("pass") == "gains"]
+    lowest = min(row["zeta"] for row in grid)
+    assert max(row["wn"] for row in grid if abs(row["zeta"] - lowest) < 1e-3) > 1.03 * stated_ceiling, (stated_ceiling, grid)
+    assert all(entry["ratio"] <= 1.05 for entry in rules_on_truth(plant, servo, tuning.gains["f1_j0"], hand.objective).values())

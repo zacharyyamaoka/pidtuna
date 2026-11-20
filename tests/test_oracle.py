@@ -285,3 +285,19 @@ def test_an_arm_joints_true_loop_takes_the_gravity_the_true_robot_holds_over_the
     assert loop.origin_rad is None and abs(loop.gravity_load_nm) == pytest.approx(held)
     pendulum = sim.true_joint_model(servo.name).gravity_nm
     assert pendulum < held < sim.true_gravity_over(servo.name, reach)  # more than at home, less than the projection says
+
+
+def test_every_arm_joint_gets_a_closed_form_cost_on_the_truth():
+    """Contract amendment 2 grades a multi-joint joint against tuned_cost / closed_form_cost - 1 as well as its regret, so the closed form's
+    cost on the TRUE plant must be there for every arm joint (its gains play beside the search's, whichever side of the rules they fall)."""
+
+    import math
+
+    from pidtuna import tune_arm
+    from pidtuna.plants.morphologies import case
+
+    arm = case("rr_arm", description_seed=0)
+    tuning = tune_arm(arm.arm_plant, arm.objective, feedforward=arm.feedforward, seeds=arm.seed, oracle=True)
+    assert set(tuning.ideal) == {servo.name for servo in arm.arm_plant.arm.joints}
+    for joint, ideal in tuning.ideal.items():
+        assert ideal.closed_form is not None and ideal.closed_form_cost is not None and math.isfinite(ideal.closed_form_cost), (joint, ideal.closed_form_cost)

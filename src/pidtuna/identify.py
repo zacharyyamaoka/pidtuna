@@ -140,6 +140,24 @@ def _rows_with_position(
     return np.vstack(blocks), np.concatenate(torques), np.concatenate(positions)
 
 
+def inertia_interval(pooled: float, per_tape: Sequence[float]) -> tuple[float, float]:
+    """(light, heavy) ends of what the inertia may be, from a joint-wide fit and each identification tape's own: the pooled value at both
+    ends, unless it lies outside the range of the tapes' own fits (two at least) - then the interval runs from the pool to their median.
+
+    WHY (the simulated hands): the joint-wide fit read a fingertip 28 % light while every tape alone read it 12-52 % heavier than the pool
+    - the tapes' different friction and gravity operating points, pooled, trade against the inertia - and another 2 % right while its
+    tapes alone read it 26 % heavy. Neither side can be told right from the data, so the tune holds each rule at the end that is worse for
+    it: the gain margin at the light end, the damping floor at the heavy end (``tune``). A pool inside the tapes' range is no evidence
+    of a bias and stands as a point.
+    """
+
+    fits = sorted(value for value in per_tape if value is not None and value > 0)
+    if len(fits) < 2 or fits[0] <= pooled <= fits[-1]:
+        return pooled, pooled
+    median = float(np.median(fits))
+    return min(pooled, median), max(pooled, median)
+
+
 PASS_BINS = 10  # position bins over the passes' span
 PASS_MIN_ROWS = 3  # rows each way a bin needs to be paired
 PASS_MIN_BINS = 4  # paired bins the gravity fit needs

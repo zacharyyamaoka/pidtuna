@@ -90,3 +90,17 @@ def test_a_structural_mode_is_read_off_the_motor_sides_response_or_reported_inco
     hz = structural_mode([_two_mass_trace(motor, link, stiffness)], 8.0, 30.0)
     assert hz is not None and hz == pytest.approx(true_hz, rel=0.08)
     assert structural_mode([_two_mass_trace(25.3, 0.0, stiffness)], 8.0, 30.0) is None
+
+
+def test_a_pooled_inertia_outside_every_tape_alone_becomes_an_interval():
+    """hand_9's fingertips: the joint-wide fit read J 28 % and 17 % light while every identification tape fitted alone read it 12-52 %
+    heavier than the pooled fit; hand_6's f2_j1 read 2 % right while its tapes alone read it 26 % heavy. Which side is right cannot be told
+    from the data, so such a fit becomes an interval from the pool to the tapes' median; a pool inside their range stays a point."""
+
+    from pidtuna.identify import inertia_interval
+
+    assert inertia_interval(0.724, [1.10, 1.04, 0.905]) == pytest.approx((0.724, 1.04))  # lighter than every tape alone
+    assert inertia_interval(0.826, [1.008, 0.95]) == pytest.approx((0.826, 0.979))  # two tapes: their median is their mean
+    assert inertia_interval(1.2, [0.9, 1.0]) == pytest.approx((0.95, 1.2))  # heavier than every tape alone
+    assert inertia_interval(1.152, [0.99, 1.01, 1.63]) == (1.152, 1.152)  # inside their range: a point
+    assert inertia_interval(0.9, [1.0]) == (0.9, 0.9)  # one tape is no evidence against the pool
