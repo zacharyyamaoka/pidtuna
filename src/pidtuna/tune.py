@@ -61,6 +61,7 @@ MAX_IDENT_WN_DT = 0.5
 # spares stay. The oracle and the search keep the band and margin exactly as the caller set them
 GAIN_MARGIN_SPARE = 0.10
 DAMPING_SPARE = 0.05
+IDENT_SLOW_SHARE = 0.075  # identification rows only where the joint moves faster than this share of its top speed
 MIN_TRUSTED_ROWS = 300  # fewer moving rows than this at the as-found gains: identify again at the analytic seed's, when there is one
 IDENT_SOFTENINGS = 2  # at most this many softer re-identifications
 DELAY_KD_SCALES = (0.6, 1.6)  # the same chirp at a 2.7x kd ratio: a clean test of the state/torque delay
@@ -455,13 +456,17 @@ def tune(
     log(f"  state/torque delay {1e3 * delay:.2f} ms ({delay_how})")
     record.record("identify", name, "delay", f"state/torque delay {1e3 * delay:.2f} ms ({delay_how})", tapes=(chirp,),
                   data={"delay_ms": 1e3 * delay, "how": delay_how, "kd_scales": [soft_kd, stiff_kd]}, traces=(soft, stiff))  # fmt: skip
+    # WHY rows only away from sticking (the simulated hands against their truth): near a reversal MuJoCo's dry friction sticks
+    # and the Coulomb term cannot carry it, and those rows moved a finger's pooled J -33 % to +16 % (median 8.4 %); fitted only where every
+    # row's derivative window moves faster than IDENT_SLOW_SHARE of the joint's top speed (0.3 rad/s on a finger), median 2.8 %, worst 8.3 %
+    slow = IDENT_SLOW_SHARE * servo.envelope.max_speed_rad_s
     # WHY a spring term where the description states a spring on a linear axis (contract amendment 1): without it the chirp read a 1000 N/m
     # return spring as negative inertia (J 1.30 kg against 2.5) and every wn mapped to the wrong kp. A rotary joint's gravity about its
     # rest pose is already its sin/cos columns
     spring = ({"spring": True, "spring_origin": servo.envelope.origin_rad or 0.0}
               if servo.linear and servo.priors is not None and servo.priors.stiffness_nm_rad > 0 else {})  # fmt: skip
     # the two probes measure delta only: at full kp they carry the fast-loop bias the softer re-identification below avoids
-    model = identify(ident_traces, priors=servo.priors, sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear, **spring)
+    model = identify(ident_traces, priors=servo.priors, sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear, min_speed_rad_s=slow, **spring)
 
     def model_event(label: str) -> None:
         log(f"  J {model.inertia_kg_m2:.4g} kg.m2  b {model.viscous_nm_s_rad:.3g}  tau_c {model.coulomb_nm:.3g} N.m  gravity {model.gravity_nm:.3g} N.m  "
@@ -486,7 +491,7 @@ def tune(
         at_seed = Controller(seed, ff, label="identification at the analytic seed")
         ident_traces = run_many(plant, [(tape, at_seed) for tape in ident_tapes])
         record.record("identify", name, "run", at_seed.label, gains=seed, tapes=ident_tapes, traces=ident_traces)
-        model = identify(ident_traces, priors=servo.priors, sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear, **spring)
+        model = identify(ident_traces, priors=servo.priors, sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear, min_speed_rad_s=slow, **spring)
         model = replace(model, source=f"{model.source}, at the analytic seed's gains")
         ident_gains = seed
         model_event("identified at the analytic seed's gains")
@@ -505,7 +510,7 @@ def tune(
         probe = Controller(probe_gains, ff, label=f"identification probe x{probe_scale:.2f}")
         softer_traces = run_many(plant, [(tape, probe) for tape in ident_tapes])
         record.record("identify", name, "run", probe.label, gains=probe_gains, tapes=ident_tapes, traces=softer_traces)
-        softer = identify(softer_traces, priors=servo.priors, sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear, **spring)
+        softer = identify(softer_traces, priors=servo.priors, sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear, min_speed_rad_s=slow, **spring)
         if softer.source.startswith("prior") and not model.source.startswith("prior"):
             note(f"A softer identification probe (x{probe_scale:.2f}) did not move the joint; J comes from wn.dt above {MAX_IDENT_WN_DT} and may read high.")
             break
@@ -517,7 +522,7 @@ def tune(
         # each identification tape alone, against the pooled fit (identify.pooled_inertia): a pool lighter than every tape is not trusted
         def alone(trace: Trace) -> float | None:
             try:
-                fit = identify([trace], sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear, intervals=False, **spring)
+                fit = identify([trace], sample_phase=sample_phase, torque_delay_s=delay, linear=servo.linear, intervals=False, min_speed_rad_s=slow, **spring)
             except ValueError:
                 return None
             return fit.inertia_kg_m2 if fit.source.startswith("identified") else None

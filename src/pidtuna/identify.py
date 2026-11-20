@@ -93,18 +93,19 @@ def interval_mean_torque(trace: Trace, qd: np.ndarray, qdd: np.ndarray, *, sampl
 
 def rows_of(
     traces: Iterable[Trace], *, band_rad_s: float = 0.01, sample_phase: float = 0.5, torque_delay_s: float = 0.0, linear: bool = False,
-    spring_origin: float | None = None,
+    spring_origin: float | None = None, min_speed_rad_s: float = MIN_SPEED_RAD_S,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Stacked (regressor, torque) over every moving, unsaturated, in-tape row; the feed-forward is part of the torque. ``spring_origin``:
     append a position column (q - origin), the spring term (None: none)."""
 
     matrix, torque, _ = _rows_with_position(traces, band_rad_s=band_rad_s, sample_phase=sample_phase, torque_delay_s=torque_delay_s,
-                                            linear=linear, spring_origin=spring_origin)  # fmt: skip
+                                            linear=linear, spring_origin=spring_origin, min_speed_rad_s=min_speed_rad_s)  # fmt: skip
     return matrix, torque
 
 
 def _rows_with_position(
-    traces: Iterable[Trace], *, band_rad_s: float, sample_phase: float, torque_delay_s: float, linear: bool, spring_origin: float | None
+    traces: Iterable[Trace], *, band_rad_s: float, sample_phase: float, torque_delay_s: float, linear: bool, spring_origin: float | None,
+    min_speed_rad_s: float = MIN_SPEED_RAD_S,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """``rows_of`` plus each row's position (the interval's midpoint, as the regressor uses it)."""
 
@@ -116,7 +117,7 @@ def _rows_with_position(
         qd, qdd = smooth_derivatives(window.t, window.q, window_s=DERIVATIVE_WINDOW_S)
         # WHY a row is kept only if its whole derivative window is moving (measured): a stick at a reversal is a kink
         # in velocity, and a 110 ms polynomial straddling it smears qdd - on a geared servo that read +44 % inertia and +48 % viscous
-        slow = np.abs(qd) < max(MIN_SPEED_RAD_S, band_rad_s)
+        slow = np.abs(qd) < max(min_speed_rad_s, band_rad_s)
         # WHY the centred slice of the full convolution, not mode="same": "same" is max(rows, kernel) long, so a run cut short after
         # 8 rows (a finger sagging past its travel) against a 13-row kernel broke the mask's shape; for longer runs the two are equal
         half = _half_rows(window.t)
@@ -265,6 +266,7 @@ def identify(
     linear: bool = False,
     spring: bool = False,
     spring_origin: float = 0.0,
+    min_speed_rad_s: float = MIN_SPEED_RAD_S,
 ) -> PlantModel:
     """The joint's model from traces; refuses (falls back to priors, ``source="prior"``) when the motion cannot tell the terms apart.
 
@@ -272,13 +274,19 @@ def identify(
     sin/cos columns are then nearly constant over a small travel - collinear with nothing useful. Dropping them is the
     honest model for that joint; a refusal is for when inertia or friction cannot be separated.
 
+    ``min_speed_rad_s``: a row is used only if its whole derivative window moves faster than this (default MIN_SPEED_RAD_S). WHY a
+    caller may raise it (the simulated hands, against the truth): near a reversal a joint's dry friction sticks and the Coulomb term
+    cannot carry it - fitted per tape with the TRUE gravity and friction removed, a finger's chirp still read J -62 % to +36 %, and on rows
+    faster than 0.3 rad/s -1 % to +18 %.
+
     ``spring``: fit a spring term k (q - ``spring_origin``) too, into ``stiffness_nm_rad``. WHY (contract amendment 1): on a linear axis
     on a 1000 N/m spring, without it the chirp (qdd = -w^2 q) read the spring as negative inertia - J 1.30 kg against 2.5. A rotary
     joint's gravity about its rest pose is already its sin/cos columns.
     """
 
     origin = spring_origin if spring else None
-    matrix, torque = rows_of(traces, band_rad_s=band_rad_s, sample_phase=sample_phase, torque_delay_s=torque_delay_s, linear=linear, spring_origin=origin)
+    matrix, torque = rows_of(traces, band_rad_s=band_rad_s, sample_phase=sample_phase, torque_delay_s=torque_delay_s, linear=linear, spring_origin=origin,
+                             min_speed_rad_s=min_speed_rad_s)  # fmt: skip
     if len(torque) < 50:
         return _prior_or_raise(priors, f"{len(torque)} moving rows (< 50)")
     # WHY drop the sin column on a linear axis: its regressor is all zeros (a constant force lives in the cos column)

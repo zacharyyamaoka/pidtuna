@@ -159,3 +159,27 @@ def test_the_analytic_start_reads_the_description_not_the_hidden_truth():
         assert seeds[0][name].kp == pytest.approx(seeds[1][name].kp, rel=1e-6)
         assert seeds[0][name].kd == pytest.approx(seeds[1][name].kd, rel=1e-6)
         assert feedforwards[0][name] == feedforwards[1][name]
+
+
+@pytest.mark.parametrize("joint", ["f2_j2", "f1_j1", pytest.param("f0_j2", marks=pytest.mark.xfail(reason="the fingertip at this fixed loop still reads J "
+                                                                                       "-27 % (the tune's own loop reads +7 %)", strict=False))])
+def test_a_finger_inertia_is_read_away_from_its_sticking(joint):
+    """Round 9, against the sim's truth (hand_9, first description): fitted per tape with the TRUE gravity and friction removed, a finger's
+    chirp still read J -62 % to +36 %; on rows faster than 0.3 rad/s it read -1 % to +18 %. The rows near a reversal, where MuJoCo's dry
+    friction sticks, carry what the Coulomb term cannot. Over 30 finger joints the pooled fit went from a median |J error| of 8.4 % (p90
+    15.8 %, worst 33 %) to 2.8 % (p90 7.4 %, worst 8.3 %) once every row whose derivative window comes under 0.3 rad/s is left out."""
+
+    from pidtuna import tapes
+    from pidtuna.identify import identify
+    from pidtuna.oracle import true_model
+    from pidtuna.plants.morphologies import case
+    from pidtuna.types import Controller, Gains
+
+    hand = case("hand_9", description_seed=0)
+    servo, plant = hand.arm_plant.arm.joint(joint), hand.arm_plant.joint(joint, holds={})
+    truth = true_model(plant).inertia_kg_m2
+    wn = 0.2 * servo.command_rate_hz  # the identification loop the tune aims for, placed on the truth: this tests the fit, not the placement
+    probe = Controller(Gains(truth * wn * wn, 2 * 0.8 * wn * truth), hand.feedforward[joint])
+    traces = [plant.run(tape, probe) for tape in tapes.identification(servo)]
+    model = identify(traces, sample_phase=0.0, min_speed_rad_s=0.075 * servo.envelope.max_speed_rad_s)
+    assert abs(model.inertia_kg_m2 / truth - 1) < 0.05, model
