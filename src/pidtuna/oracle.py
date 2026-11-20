@@ -83,14 +83,14 @@ def true_loop(plant: Plant, servo: Servo) -> LoopModel | None:
         gravity_load += truth.spring_nm_rad * (origin - truth.spring_rest_rad)  # a spring off its rest loads the joint at the origin too
     if truth is not None and hasattr(truth, "torque_bandwidth_hz"):
         loop = loop_of_truth(truth, cap, travel=servo.envelope.travel_rad, structural_hz=_two_mass_hz(truth))
-        return replace(loop, gravity_load_nm=gravity_load)
+        return replace(loop, gravity_load_nm=gravity_load, origin_rad=origin, backlash_rad=getattr(truth, "backlash_rad", 0.0))
     sim, name = plant.sim, plant.name
     configured, joint = sim.loop(name), sim.truths[name]
     quantum = ((1.0 if servo.linear else 2 * math.pi) / joint.encoder_counts_per_rev) if joint.encoder_counts_per_rev else 0.0
     # ArmSim filters the TRUE velocity and adds white noise after the filter: its velocity noise is the truth's alone
     return LoopModel(delay_s=configured["delay_s"], torque_bandwidth_hz=configured["torque_bandwidth_hz"], velocity_filter_hz=configured["velocity_filter_hz"],
                      loop_hz=configured["loop_hz"], velocity_noise_rad_s=joint.velocity_noise_rad_s, position_quantum_rad=quantum, torque_cap_nm=cap,
-                     travel=servo.envelope.travel_rad, gravity_load_nm=gravity_load)  # fmt: skip
+                     travel=servo.envelope.travel_rad, gravity_load_nm=gravity_load, origin_rad=origin)  # fmt: skip
 
 
 def closed_form_ideal(plant: Plant, servo: Servo, objective: Objective | None = None) -> tuple[Gains, dict[str, Any]] | None:

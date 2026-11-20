@@ -175,6 +175,8 @@ class PlantModel:
     # a spring-like term at the working point (N.m/rad; a linear axis N/m): a return spring, or a pendulum's gravity linearised there.
     # The closed form subtracts it: kp = J wn^2 - k. 0 = none (an identified model never fits one).
     stiffness_nm_rad: float = 0.0
+    # the gearbox's dead band (rad; a linear axis m) as the description states it - what an error must also cross before the gears push
+    backlash_rad: float = 0.0
 
     def feedforward(
         self, coulomb_fraction: float = 1.0, *, band_rad_s: float = 0.05, viscous: bool = True, inertia: bool = True, gravity: bool = True
@@ -248,6 +250,9 @@ class Servo:
     # the datasheet rotor + gearbox inertia reflected to the joint (J_rotor N^2; a linear axis: reflected mass, kg) - what the robot's
     # NOMINAL model carries; None = the description does not state it (the nominal model then has none)
     rotor_inertia_kg_m2: float | None = None
+    # the first structural mode the description knows (Hz: a gearbox's or a belt's stiffness against the inertia split, from the
+    # datasheet); None = none known. The tune measures it around this figure and caps the bandwidth at a third of what it finds
+    structural_hz: float | None = None
 
     @property
     def linear(self) -> bool:

@@ -55,6 +55,12 @@ class LoopModel:
     # the gravity torque the description predicts at the working point (an arm's model gravity at home; a lever's at its origin) - it uses
     # the cap whether the joint's own feed-forward or the arm's carries it. None: the model's gravity amplitude (conservative).
     gravity_load_nm: float | None = None
+    # WHY the travel and the backlash (round 3, the lever): its closed form took gravity at the origin (0.99 N.m) where the tapes reach
+    # 2.04 N.m, and no backlash where the gearbox has 1 mrad, and the true plant saturated 26-28 % of its rows at it. ``origin_rad``: the
+    # working point, so the bound takes the model's gravity over the whole reach the tapes cover (TAPE_REACH x travel) either side of it
+    # (None: ``gravity_load_nm``); ``backlash_rad``: the dead band an error must also cross before the gears push
+    origin_rad: float | None = None
+    backlash_rad: float = 0.0
 
 
 def gain_margin(inertia: float, viscous: float, gains: Gains, loop: LoopModel, stiffness: float = 0.0) -> float:
@@ -78,17 +84,44 @@ def candidate(model: PlantModel, loop: LoopModel, wn: float, zeta: float) -> Gai
     return gains
 
 
-def linear_range_kp(model: PlantModel, loop: LoopModel) -> float:
-    """The largest kp whose push against an error of ``linear_range`` x travel stays inside the cap left after the load (gravity at the
-    working point, Coulomb friction) - inf when the loop states no travel or cap.
+def linear_range_wn(model: PlantModel, loop: LoopModel, zeta: float) -> float:
+    """The largest wn whose closed-form gains at ``zeta`` keep (kp + kd wn) inside ``linear_range_budget`` (inf when it is unbounded).
+    (kp + kd wn) = (1 + 2 zeta) J wn^2 - b wn - k: the positive root."""
+
+    budget = linear_range_budget(model, loop)
+    if not math.isfinite(budget):
+        return math.inf
+    a, b, c = (1.0 + 2.0 * zeta) * model.inertia_kg_m2, -model.viscous_nm_s_rad, -(budget + model.stiffness_nm_rad)
+    return (-b + math.sqrt(b * b - 4 * a * c)) / (2 * a) if b * b - 4 * a * c >= 0 else 0.0
+
+
+def linear_range_budget(model: PlantModel, loop: LoopModel) -> float:
+    """The largest PD push (kp + kd wn, N.m/rad) whose response to an error of ``linear_range`` x travel plus the backlash stays inside the
+    cap left after the load (gravity over the tapes' reach, Coulomb friction) - inf when the loop states no travel or cap.
 
     WHY the headroom, not the cap (the simulated lever): a joint holding 4 N.m of gravity under a ~5 N.m cap has ~1 N.m left for
     feedback; against the whole cap the analytic point asked 47x the board's kp and saturated 14 % of the rows."""
 
     if not (loop.travel and math.isfinite(loop.torque_cap_nm)):
         return math.inf
-    load = model.gravity_nm if loop.gravity_load_nm is None else abs(loop.gravity_load_nm)
-    return (loop.torque_cap_nm - load - model.coulomb_nm) / (loop.linear_range * loop.travel)
+    if loop.origin_rad is not None:
+        load = gravity_over_reach(model, loop.origin_rad, TAPE_REACH * loop.travel)
+    else:
+        load = model.gravity_nm if loop.gravity_load_nm is None else abs(loop.gravity_load_nm)
+    span = loop.linear_range * loop.travel + max(loop.backlash_rad, model.backlash_rad)
+    return (loop.torque_cap_nm - load - model.coulomb_nm) / span
+
+
+TAPE_REACH = 0.95  # the furthest any evaluation tape moves from the origin, as a share of the travel (tapes.evaluation's pickplace)
+
+
+def gravity_over_reach(model: PlantModel, origin: float, reach: float) -> float:
+    """The largest |gravity| the model predicts over origin +- reach (a linear axis: its constant force)."""
+
+    if model.linear:
+        return abs(model.gravity_cos_nm)
+    q = np.linspace(origin - reach, origin + reach, 401)
+    return float(np.max(np.abs(model.gravity_sin_nm * np.sin(q) + model.gravity_cos_nm * np.cos(q))))
 
 
 def limits(model: PlantModel, loop: LoopModel, gains: Gains, *, margin: float, min_damping: float | None = None) -> dict[str, bool]:
@@ -103,7 +136,9 @@ def limits(model: PlantModel, loop: LoopModel, gains: Gains, *, margin: float, m
         "quantization": not (loop.position_quantum_rad > 0 and math.isfinite(loop.torque_cap_nm))
         or gains.kp * loop.position_quantum_rad <= loop.quantum_fraction * loop.torque_cap_nm,
         "structural mode": not loop.structural_hz or wn <= 2 * math.pi * loop.structural_hz / 3.0,
-        "linear range": gains.kp <= linear_range_kp(model, loop),
+        # WHY kd x wn too (round 3, the lever): an error relaxing at the loop's bandwidth moves at wn x its size, and in motion the D
+        # term's push saturated the true lever as surely as the P term's (kd 5.3 vs 3.0 at kp 90: 6.6 % vs 2.2 % of rows at the cap)
+        "linear range": gains.kp + gains.kd * wn <= linear_range_budget(model, loop),
     }
 
 

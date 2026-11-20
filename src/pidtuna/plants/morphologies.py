@@ -156,7 +156,9 @@ def described_single(name: str, truth: Any, servo: Servo, description_seed: int)
                        coulomb_nm=truth.coulomb_nm * factors["friction"], gravity_sin_nm=truth.gravity_sin_nm * factors["gravity"],
                        gravity_cos_nm=truth.gravity_cos_nm * factors["gravity"], linear=truth.linear, source=f"description (seed {description_seed})")  # fmt: skip
     # the spring-like term the description predicts at the origin: its spring and its gravity's slope there (what the closed form subtracts)
-    return replace(model, stiffness_nm_rad=truth.spring_nm_rad * factors["spring"] + model.gravity_stiffness_at(origin)), factors
+    # the gearbox's datasheet backlash is the description's too (the dead band is a catalogue figure, not a load it misjudges)
+    return replace(model, stiffness_nm_rad=truth.spring_nm_rad * factors["spring"] + model.gravity_stiffness_at(origin),
+                   backlash_rad=getattr(truth, "backlash_rad", 0.0)), factors
 
 
 def configured_loop(truth: Any, servo: Servo, model: PlantModel, *, structural_hz: float = 0.0) -> LoopModel:
@@ -166,7 +168,7 @@ def configured_loop(truth: Any, servo: Servo, model: PlantModel, *, structural_h
     loop = loop_of_truth(truth, min(servo.envelope.max_torque_nm, servo.torque_limit_nm), travel=servo.envelope.travel_rad, structural_hz=structural_hz)
     origin = servo.envelope.origin_rad or 0.0
     load = model.gravity_cos_nm if model.linear else model.gravity_sin_nm * math.sin(origin) + model.gravity_cos_nm * math.cos(origin)
-    return replace(loop, velocity_noise_rad_s=NO_STATED_NOISE, gravity_load_nm=load)
+    return replace(loop, velocity_noise_rad_s=NO_STATED_NOISE, gravity_load_nm=load, origin_rad=origin, backlash_rad=model.backlash_rad)
 
 
 def _single(name: str, description_seed: int, objective: Objective) -> Case:
@@ -176,7 +178,7 @@ def _single(name: str, description_seed: int, objective: Objective) -> Case:
     factory, truth, structural, title, unit = _single_truth(name)
     model, factors = described_single(name, truth, factory, description_seed)
     seed, _ = analytic_controller(model, configured_loop(truth, factory, model, structural_hz=structural), objective)
-    servo = replace(_guarded(factory, seed), priors=model)
+    servo = replace(_guarded(factory, seed), priors=model, structural_hz=structural or None)
     plant = ServoSim(servo, truth)
     ideal = closed_form_ideal(plant, servo, objective)
     _check_guard(name, servo, ideal[0])
@@ -247,7 +249,7 @@ def joint_loop(sim, servo: Servo) -> LoopModel:
     return LoopModel(delay_s=configured["delay_s"], torque_bandwidth_hz=configured["torque_bandwidth_hz"], velocity_filter_hz=configured["velocity_filter_hz"],
                      loop_hz=configured["loop_hz"], velocity_noise_rad_s=NO_STATED_NOISE, position_quantum_rad=quantum,
                      torque_cap_nm=min(servo.envelope.max_torque_nm, servo.torque_limit_nm), travel=servo.envelope.travel_rad,
-                     gravity_load_nm=sim.model_gravity(servo.name))  # fmt: skip
+                     gravity_load_nm=sim.model_gravity(servo.name), origin_rad=servo.envelope.origin_rad or 0.0)  # fmt: skip
 
 
 def _wrong_inertia(name: str, arm, truths, path, payload_kg: float, payload_site: str, description_seed: int):

@@ -229,3 +229,40 @@ def test_tune_arm_grades_each_joint_against_an_ideal_that_passed_the_arm_check(m
     assert calls and set(result.ideal) == {"a", "b"}
     assert all("arm_check" in ideal.info for ideal in result.ideal.values())
     assert result.log.find(stage="ideal", kind="arm check")
+
+
+def test_the_lever_linear_range_takes_gravity_over_the_travel_and_the_backlash():
+    """Round 3: the lever's closed form (kp 470, its linear-range bound) saturated 26-28 % of the true plant's rows even under the TRUE
+    model's feed-forward. The bound took gravity at the origin (0.99 N.m) where the tapes reach 2.04 N.m, and had no backlash (1 mrad
+    in the gearbox). The true loop now carries both, and the bound uses them."""
+
+    import numpy as np
+
+    from pidtuna.analytic import linear_range_budget as linear_range_kp
+
+    plant, servo = _lever_plant()
+    truth, loop, model = plant.truth, true_loop(plant, servo), true_model(plant)
+    assert loop.backlash_rad == pytest.approx(truth.backlash_rad) and loop.origin_rad == servo.envelope.origin_rad
+    reach = 0.95 * servo.envelope.travel_rad
+    q = np.linspace(servo.envelope.origin_rad - reach, servo.envelope.origin_rad + reach, 401)
+    worst = float(np.max(np.abs(truth.gravity_sin_nm * np.sin(q) + truth.gravity_cos_nm * np.cos(q))))
+    expected = (3.0 - worst - truth.coulomb_nm) / (0.01 * servo.envelope.travel_rad + truth.backlash_rad)
+    assert linear_range_kp(model, loop) == pytest.approx(expected, rel=0.01)
+
+
+def test_the_linear_range_counts_the_derivative_push_too():
+    """Round 3, the lever again: with gravity over the travel and the backlash in, the closed form (kp 90, kd 5.3) still saturated 6.6 %
+    of the true plant's rows - every saturated row in motion, at 3-9 mrad of error - while kp 90 with kd 3.0 saturated 2.2 %. An error
+    relaxing at the loop's bandwidth also moves at wn x its size, so the PD's whole push (kp + kd wn) x the span must fit the headroom."""
+
+    from pidtuna.analytic import limits, linear_range_budget
+
+    plant, servo = _lever_plant()
+    model, loop = true_model(plant), true_loop(plant, servo)
+    budget = linear_range_budget(model, loop)
+    gains = Gains(0.95 * budget, 5.3)  # kp alone inside the budget; kd x wn pushes it past
+    assert not limits(model, loop, gains, margin=2.0)["linear range"]
+    wn = gainlib.bandwidth_of(gains, model)[0]
+    small = Gains(0.3 * budget, 0.1)
+    assert limits(model, loop, small, margin=2.0)["linear range"] == (small.kp + small.kd * gainlib.bandwidth_of(small, model)[0] <= budget)
+    assert gains.kp + gains.kd * wn > budget
