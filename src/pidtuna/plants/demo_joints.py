@@ -71,7 +71,7 @@ def described_loop(servo: Servo, truth: Truth) -> LoopModel:
     delivered kp 45.7 / kd 2.98, 17.8 % past the linear range on the truth. A real description of a configured board on a catalogue gearbox
     states both (the oracle cases' descriptions do: ``morphologies.configured_loop``)."""
 
-    loop = loop_of_truth(truth, min(servo.envelope.max_torque_nm, servo.torque_limit_nm))
+    loop = loop_of_truth(truth, servo.torque_cap_nm)
     return replace(loop, velocity_noise_rad_s=0.0, backlash_rad=truth.backlash_rad)
 
 

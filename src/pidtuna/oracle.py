@@ -73,7 +73,7 @@ def _two_mass_hz(truth: Any) -> float:
 def true_loop(plant: Plant, servo: Servo) -> LoopModel | None:
     """The plant's configured loop with its TRUE sensor noise and structural mode (the oracle may read the truth; a description may not)."""
 
-    cap = min(servo.envelope.max_torque_nm, servo.torque_limit_nm)
+    cap = servo.torque_cap_nm
     model = true_model(plant)
     if model is None:
         return None
@@ -202,7 +202,7 @@ def search_ideal(
         (reference, reference_traces), = evaluate(plant, [as_found], tape_set, repeats)
     else:
         reference_traces = []
-    cap = min(servo.envelope.max_torque_nm, servo.torque_limit_nm)
+    cap = servo.torque_cap_nm
     if chatter_nm is None:
         chatter_nm = max(objective.max_chatter_fraction * cap, 1.5 * reference.chatter_nm)
     if ringing_mrad is None:

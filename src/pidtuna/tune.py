@@ -452,7 +452,7 @@ def tune(
     (kp_low, kp_high), (kd_low, kd_high) = servo.gain_bounds()
     record.record("tune", name, "start", f"{name}: tune kp and kd under a held feed-forward ({describe(ff)})", gains=servo.gains,
                   data={"axis": servo.axis, "feedforward": describe(ff), "objective": asdict(objective), "command_rate_hz": servo.command_rate_hz,
-                        "torque_cap_nm": min(servo.envelope.max_torque_nm, servo.torque_limit_nm),
+                        "torque_cap_nm": servo.torque_cap_nm,
                         "guard": None if servo.envelope.gain_scale_range is None and servo.envelope.kd_range is None else {"kp": [kp_low, kp_high], "kd": [kd_low, kd_high]},
                         "travel_rad": servo.envelope.travel_rad})  # fmt: skip
 
@@ -588,7 +588,7 @@ def tune(
     log(f"  as found: wn {wn_found:.3g} rad/s, zeta {zeta_found:.2f}")
 
     ringing_mrad = objective.ringing_mrad or max(3.0 * hold_noise_mrad(ident_traces), ringing_floor_mrad(servo))
-    torque_cap = min(servo.envelope.max_torque_nm, servo.torque_limit_nm)
+    torque_cap = servo.torque_cap_nm
     eval_tapes = [tapes.within_torque(tape, servo, model) for tape in tapes.evaluation(servo, seed=0)]
     held_out = [tapes.within_torque(tape, servo, model) for tape in tapes.evaluation(servo, seed=held_out_seed)]
     eased = [tape.name for tape, original in zip(eval_tapes + held_out, tapes.evaluation(servo, seed=0) + tapes.evaluation(servo, seed=held_out_seed)) if tape != original]

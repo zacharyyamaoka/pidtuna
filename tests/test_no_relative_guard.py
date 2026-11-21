@@ -34,12 +34,12 @@ def pendulum_servo() -> Servo:
 
 
 def test_the_default_envelope_carries_no_relative_gain_cap():
-    envelope = Envelope()
+    envelope = Envelope(travel_rad=0.3, max_speed_rad_s=2.0)  # travel and speed stated (a bare Envelope() is refused)
     assert envelope.gain_scale_range is None and envelope.kd_scale_range is None
     (kp_low, kp_high), (kd_low, kd_high) = pendulum_servo().gain_bounds()
     assert (kp_low, kd_low) == (0.0, 0.0) and math.isinf(kp_high) and math.isinf(kd_high)
     # a caller's range (one that names its source) still bounds the gains, kd on its own when it says so
-    cited = Servo(name="cited", gains=Gains(10.0, 1.0), torque_limit_nm=1.0, envelope=Envelope(gain_scale_range=(0.5, 3.0), kd_scale_range=(0.5, 6.0)))
+    cited = Servo(name="cited", gains=Gains(10.0, 1.0), torque_limit_nm=1.0, envelope=Envelope(travel_rad=0.3, max_speed_rad_s=2.0, gain_scale_range=(0.5, 3.0), kd_scale_range=(0.5, 6.0)))
     assert cited.gain_bounds() == ((5.0, 30.0), (0.5, 6.0))
 
 

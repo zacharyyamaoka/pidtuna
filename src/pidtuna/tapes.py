@@ -255,7 +255,7 @@ def within_torque(tape: Tape, servo: Servo, model: PlantModel, *, fraction: floa
 
     if tape.kind != "waypoints":
         return tape
-    cap = fraction * min(servo.envelope.max_torque_nm, servo.torque_limit_nm)
+    cap = fraction * servo.torque_cap_nm
     candidate = tape
     for _ in range(12):
         if float(np.max(demanded_torque(candidate, servo, model))) <= cap:

@@ -153,7 +153,7 @@ def configured_loop(truth: Any, servo: Servo, model: PlantModel, *, structural_h
     """The loop as the board's configuration states it (delay, current loop, filter, rate, encoder) and the load the DESCRIPTION predicts at
     the origin; no sensor noise (the descriptions state none)."""
 
-    loop = loop_of_truth(truth, min(servo.envelope.max_torque_nm, servo.torque_limit_nm), travel=servo.envelope.travel_rad, structural_hz=structural_hz)
+    loop = loop_of_truth(truth, servo.torque_cap_nm, travel=servo.envelope.travel_rad, structural_hz=structural_hz)
     origin = servo.envelope.origin_rad or 0.0
     load = model.gravity_cos_nm if model.linear else model.gravity_sin_nm * math.sin(origin) + model.gravity_cos_nm * math.cos(origin)
     return replace(loop, velocity_noise_rad_s=NO_STATED_NOISE, gravity_load_nm=load, origin_rad=origin, backlash_rad=model.backlash_rad)
@@ -236,7 +236,7 @@ def joint_loop(sim, servo: Servo) -> LoopModel:
     quantum = ((1.0 if servo.linear else 2 * math.pi) / truth.encoder_counts_per_rev) if truth.encoder_counts_per_rev else 0.0
     return LoopModel(delay_s=configured["delay_s"], torque_bandwidth_hz=configured["torque_bandwidth_hz"], velocity_filter_hz=configured["velocity_filter_hz"],
                      loop_hz=configured["loop_hz"], velocity_noise_rad_s=NO_STATED_NOISE, position_quantum_rad=quantum,
-                     torque_cap_nm=min(servo.envelope.max_torque_nm, servo.torque_limit_nm), travel=servo.envelope.travel_rad,
+                     torque_cap_nm=servo.torque_cap_nm, travel=servo.envelope.travel_rad,
                      gravity_load_nm=sim.model_gravity(servo.name), origin_rad=servo.envelope.origin_rad or 0.0)  # fmt: skip
 
 

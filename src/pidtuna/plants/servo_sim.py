@@ -185,7 +185,7 @@ def simulate(servo: Servo, truth: Truth, tape: Tape, controller: Controller, see
         raise ValueError(f"refused: {reason_refused}")
 
     envelope = servo.envelope
-    cap = min(envelope.max_torque_nm, servo.torque_limit_nm)
+    cap = servo.torque_cap_nm
     q0 = envelope.origin_rad or 0.0
     loop_hz, command_hz = truth.loop_hz, servo.command_rate_hz
     dt = 1.0 / loop_hz

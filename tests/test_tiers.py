@@ -182,6 +182,7 @@ def test_kd_scale_range_bounds_kd_on_its_own():
     split = replace(servo, envelope=replace(servo.envelope, gain_scale_range=(0.5, 2.0), kd_scale_range=(0.5, 50.0)))
     (kp_low, kp_high), (kd_low, kd_high) = split.gain_bounds()
     assert kp_high == pytest.approx(2.0 * servo.gains.kp) and kd_high == pytest.approx(50.0 * servo.gains.kd)
-    assert Envelope().kd_range is None and Envelope().gain_scale_range is None  # unset: no relative range at all
+    unset = Envelope(travel_rad=0.3, max_speed_rad_s=2.0)  # travel and speed are stated (a bare Envelope() is refused)
+    assert unset.kd_range is None and unset.gain_scale_range is None  # unset: no relative range at all
     shared = replace(servo, envelope=replace(servo.envelope, gain_scale_range=(0.5, 2.0)))
     assert shared.envelope.kd_range == (0.5, 2.0)  # kd follows a kp range when it sets none of its own

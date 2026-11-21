@@ -209,20 +209,27 @@ class PlantModel:
         return 0.0 if self.linear else self.gravity_sin_nm * math.cos(q) - self.gravity_cos_nm * math.sin(q)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class Envelope:
     """Everything the tuner may do to the joint. Every tape it plans stays inside; a plant refuses what does not.
+
+    ``travel_rad`` and ``max_speed_rad_s`` are stated, keyword only: no tape can be planned without them, and a bare ``Envelope()`` is
+    refused rather than filled with an invented reach or speed. ``max_torque_nm`` is an optional cap below the servo's own: None (the
+    default) means not stated, so every run is held to the servo's datasheet ``torque_limit_nm`` (``Servo.torque_cap_nm``).
 
     ``gain_scale_range``: an optional bound on every gain tried, relative to the servo's as-found gains (low, high). None (the default)
     bounds nothing relative: the gains are held by the analytic bounds (gain margin with the loop's delay, the velocity-noise budget,
     one encoder count against the torque cap, a third of the structural mode, the linear range) and the live gates (ringing, chatter,
-    saturation, crossings). A range is a cap on the joint's capability, so a caller who passes one names its source beside it: a
-    datasheet value, a measured limit, or the owner's dated words.
+    saturation, crossings). A range or a torque cap below the datasheet's is a cap on the joint's capability, so a caller who passes one
+    names its source beside it: a datasheet value, a measured limit, or the owner's dated words.
     """
 
-    travel_rad: float = 0.3
-    max_speed_rad_s: float = 1.0
-    max_torque_nm: float = 1.0
+    # WHY no defaults (the owner's rule: "we want to use things to the maximum of their datasheet"): the old 0.3 rad, 1 rad/s and 1 N.m
+    # cited nothing, and the 1 N.m one silently held any servo rated above it to 1 N.m in the sims' clamp, the tapes' easing, the chatter
+    # gate, the encoder-count bound, the linear range and the oracle
+    travel_rad: float
+    max_speed_rad_s: float
+    max_torque_nm: float | None = None
     origin_rad: float | None = None
     # WHY None (the owner's rule: "no artifical gaurds, we want to use things to the maximum of their datasheet"): the old default,
     # 0.25-2x the as-found gains, cited nothing - on a friction-dominated pendulum at zeta 0.24 it held kd under half of what the
@@ -232,6 +239,14 @@ class Envelope:
     # flashed with a token kd (0.01 N.m.s/rev) and a working kp cannot reach a damped loop inside one shared scale without also allowing
     # a kp far above what the caller's source allows; kp's ceiling is evidence about the structure, kd's about the noise budget.
     kd_scale_range: tuple[float, float] | None = None
+
+    def __post_init__(self) -> None:
+        for name, what in (("travel_rad", "reach"), ("max_speed_rad_s", "top speed")):
+            value = getattr(self, name)
+            if not (isinstance(value, (int, float, np.floating, np.integer)) and math.isfinite(value) and value > 0.0):
+                raise ValueError(f"Envelope.{name} (the joint's stated {what}) must be finite and > 0, got {value!r}")
+        if self.max_torque_nm is not None and not self.max_torque_nm > 0.0:  # NaN fails too
+            raise ValueError(f"Envelope.max_torque_nm is None (the servo's datasheet limit) or a cap > 0, got {self.max_torque_nm!r}")
 
     @property
     def kd_range(self) -> tuple[float, float] | None:
@@ -273,6 +288,14 @@ class Servo:
     @property
     def linear(self) -> bool:
         return self.axis == "linear"
+
+    @property
+    def torque_cap_nm(self) -> float:
+        """The torque every run is held to (N.m; a linear axis N): the servo's datasheet ``torque_limit_nm``, or the envelope's own cap
+        where it states a lower one. The one rule every clamp, gate and bound reads."""
+
+        stated = self.envelope.max_torque_nm
+        return self.torque_limit_nm if stated is None else min(stated, self.torque_limit_nm)
 
     @property
     def as_found(self) -> Controller:

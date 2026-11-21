@@ -118,3 +118,13 @@ measured limit, or the owner's dated words. WHY: the old default, 0.25-2x the as
 pendulum whose as-found kd gives ζ 0.24 it held kd under half of what the damping band's floor needs, so a tune delivered nothing (pidtuna
 `6882390`). The oracle cases carry no range either; the oracle's search needs none (a candidate that breaks an analytic bound on the
 true loop is never played). The thresholds and the oracle definition are unchanged.
+
+**Amendment 4 (v2.4): the envelope's travel and speed are stated, and the torque cap is the servo's datasheet limit.** `Envelope.travel_rad`
+and `Envelope.max_speed_rad_s` are required keyword-only fields, finite and above zero: no tape can be planned without them, so a bare
+`Envelope()` is refused rather than filled with an invented reach or speed. `Envelope.max_torque_nm` defaults to None, "not stated": every
+clamp, gate and bound that reads a torque cap (the sims' clamp and with it the saturation gate, the tapes' easing, the chatter gate's share
+of the cap, one encoder count against the cap, the linear range, the oracle's rules and search) reads `Servo.torque_cap_nm`, which is the
+servo's datasheet `torque_limit_nm`, or a lower envelope cap where a caller states one with its source beside it. WHY: the old defaults
+(0.3 rad, 1 rad/s, 1 N·m) cited nothing, and min(1 N·m, `torque_limit_nm`) silently held any servo rated above 1 N·m that left the field
+out to 1 N·m. Every builder in pidtuna states all three, so the 26 oracle cases' tune inputs are byte-identical to pidtuna `e9ec001`'s. The
+thresholds and the oracle definition are unchanged.

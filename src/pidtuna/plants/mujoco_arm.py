@@ -444,7 +444,7 @@ class ArmSim:
         quantum = ((1.0 if servo.linear else TAU) / truth.encoder_counts_per_rev) if truth.encoder_counts_per_rev > 0 else 0.0
         loop = LoopModel(delay_s=configured["delay_s"], torque_bandwidth_hz=configured["torque_bandwidth_hz"], velocity_filter_hz=configured["velocity_filter_hz"],
                          loop_hz=configured["loop_hz"], velocity_noise_rad_s=truth.velocity_noise_rad_s, position_quantum_rad=quantum,
-                         torque_cap_nm=min(servo.envelope.max_torque_nm, servo.torque_limit_nm))  # fmt: skip
+                         torque_cap_nm=servo.torque_cap_nm)  # fmt: skip
         gains, _ = analytic_controller(self.true_joint_model(name), loop)
         (_, kp_high), (_, kd_high) = servo.gain_bounds()
         return Gains(min(gains.kp, kp_high), min(gains.kd, kd_high))
@@ -508,7 +508,7 @@ class ArmSim:
         total_ticks = int(math.ceil((preroll_commands + rows) * ticks_per_command)) + 2
 
         home = np.array([servo.envelope.origin_rad or 0.0 for servo in joints])
-        caps = [min(servo.envelope.max_torque_nm, servo.torque_limit_nm) for servo in joints]
+        caps = [servo.torque_cap_nm for servo in joints]
         truths = [self.truths[servo.name] for servo in joints]
 
         # the reference of every joint at every command: absolute position, velocity, acceleration
