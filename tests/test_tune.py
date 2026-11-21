@@ -222,6 +222,29 @@ def test_a_chatter_stop_caps_kd_not_the_bandwidth():
     assert verdict["wn_max"] >= 1.15 * verdict["kd_ceiling"] / (2 * 0.8 * inertia), (verdict, result.notes)
 
 
+def test_a_replay_that_still_chatters_lowers_kd_onto_the_gate_itself():
+    """Held at the last quiet rung's kd, a replay whose chatter still tops the gate (kp's share of the noise) lowers kd by the excess: to
+    cap x gate / measured, where a kd x noise chatter meets the gate. WHY no spare under it (the owner's rule: no agent-picked safety
+    factor on a cap): the old aim, 0.95 x that, cited nothing and gave away 5 % of the damping the noise budget allows."""
+
+    from pidtuna.tune import sweep
+    from pidtuna.types import PlantModel
+
+    servo, plant = _noisy_joint()
+    model = PlantModel(inertia_kg_m2=0.01, viscous_nm_s_rad=0.0, coulomb_nm=0.0)
+    rows, *_ = sweep(plant, servo, model, Objective(), wn_start=60.0, ringing_mrad=1.0, chatter_nm=0.1)
+    replay = next(row for row in rows if row["kd_capped"])
+    quiet = max((row for row in rows if not row["rings"] and not row["kd_capped"]), key=lambda row: row["wn"])
+    assert replay["chatter_nm"] > quiet["chatter_nm"]  # kp's share: the same kd, a stiffer kp, a little more chatter
+    # a gate between the two: the last quiet rung passes it, the replay at the same kd does not - so kd must come down once more
+    gate = 0.5 * (quiet["chatter_nm"] + replay["chatter_nm"])
+    rows, _, why, limits = sweep(plant, servo, model, Objective(), wn_start=60.0, ringing_mrad=1.0, chatter_nm=gate)
+    held = [row for row in rows if row["kd_capped"]]
+    assert held and held[0]["chatter_nm"] > gate and held[0].get("superseded"), [(row["wn"], row["kd"], row["chatter_nm"]) for row in rows]
+    lowered = held[1]["kd"] if len(held) > 1 else limits["kd_cap"]  # the next replay's kd, or the cap the sweep stopped with
+    assert lowered == pytest.approx(held[0]["kd"] * gate / held[0]["chatter_nm"], rel=1e-9), (why, limits)
+
+
 def test_a_gap_between_an_admissible_and_a_rejected_level_is_bisected():
     """The lever: the grid's levels jump from wn 11 (admissible) to 32 rad/s (every candidate saturates) while the best admissible gains
     sit near wn 27. The refine bisects that gap in log wn until the bracket is tight, keeping the admissible side."""

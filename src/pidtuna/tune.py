@@ -294,7 +294,10 @@ def sweep(
             # table the best admissible gains sat one rung past this one, at the same kp with less kd; stopping here capped kp there.
             # First the last quiet rung's kd; if kp's own share of the noise still pushes the replay over, kd comes down by the excess
             first = limits["kd_cap"] is None
-            limits["kd_cap"] = rows[-2]["kd"] if first else limits["kd_cap"] * 0.95 * chatter_nm / row["chatter_nm"]
+            # WHY onto the gate itself (the owner's rule: no agent-picked safety factor on a cap): kd x noise chatter scales with kd, so cap x
+            # gate / measured meets the gate; the old aim, 0.95 x that, cited nothing. kp's share can leave the replay a hair over, and the
+            # next try takes that excess too
+            limits["kd_cap"] = rows[-2]["kd"] if first else limits["kd_cap"] * chatter_nm / row["chatter_nm"]
             row["superseded"] = True
             log(f"  chatter grew like kd: hold kd at {limits['kd_cap']:.4g}{' (the last quiet rung' + chr(39) + 's)' if first else ''} and keep raising kp")
             if wn > damped_until() * (1 + 1e-9):
