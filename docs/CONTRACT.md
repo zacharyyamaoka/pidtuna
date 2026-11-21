@@ -108,3 +108,13 @@ tuned cost is within 15 % of the search ideal's (as before) *or* within 15 % of 
 gain-margin-bound fingers the closed form computed from the truth already scores 0.16-0.30 against the search (gallery a6), because
 the search sits at the band edge at exactly the gain margin while a tuner must leave room for a J it identifies to about 15 %.
 Search regret stays reported beside it. Single-joint cases keep the search bar alone. Thresholds unchanged.
+
+**Amendment 3 (v2.3): the description's guard defaults to no relative gain range.** `Envelope.gain_scale_range` and
+`kd_scale_range` default to None: no gain tried is bounded by a multiple of the gains the joint runs now. A tune's climb and its deploy
+are held by the analytic bounds of §2 (gain margin with the loop's delay, the velocity-noise budget, one encoder count against the
+torque cap, ⅓ of the structural mode, the linear range) on the identified model and the stated loop, and by the live gates (ringing,
+chatter, saturation, crossings). A caller may still pass a range, and a range must cite its source beside it: a datasheet value, a
+measured limit, or the owner's dated words. WHY: the old default, 0.25-2x the as-found gains, cited nothing; on a real friction-dominated
+pendulum whose as-found kd gives ζ 0.24 it held kd under half of what the damping band's floor needs, so a tune delivered nothing (pidtuna
+`6882390`). The oracle cases carry no range either, and the oracle's search grid tops out at the analytic ceiling on the true loop. The
+thresholds and the oracle definition are unchanged.
