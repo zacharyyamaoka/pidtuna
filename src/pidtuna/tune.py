@@ -663,8 +663,11 @@ def tune(
         return min(wn_measured, rules_at(zeta))
 
     # WHY the climb stops at the analytic ceiling (the owner's rule: a cap on capability names its source): with no relative gain range, the
-    # cited bounds and the rungs' own gates are what hold the sweep; a rung above them is one the deploy could not use
-    climb_cap = min(wn_linear, wn_structural, rules_at(objective.damping_ratio))
+    # cited bounds and the rungs' own gates are what hold the sweep; a rung above them is one the deploy could not use. WHY only where the
+    # board's loop is stated: there the ceiling holds the gain margin with the loop's delay; without it the linear range and the structural
+    # mode say nothing about stability, the sweep's own onset (backed off by the gain margin) is the only evidence of it, and the climb goes
+    # on to the first ringing rung - a delayed joint stopped at its linear range (wn 196) rang at 214 and would have deployed at margin ~1.2
+    climb_cap = min(wn_linear, wn_structural, rules_at(objective.damping_ratio)) if stated_loop is not None else math.inf
     log(f"{name}: bandwidth sweep at zeta {objective.damping_ratio}" + (f" up to the analytic ceiling wn {climb_cap:.3g} rad/s" if math.isfinite(climb_cap) else ""))
     wn_seed = gainlib.bandwidth_of(seed, model)[0] if seed else None
     sweep_rows, wn_onset, sweep_stop, sweep_limits = sweep(plant, servo, model, objective, wn_start=wn_seed or wn_found, ringing_mrad=ringing_mrad,

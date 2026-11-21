@@ -116,5 +116,5 @@ torque cap, ⅓ of the structural mode, the linear range) on the identified mode
 chatter, saturation, crossings). A caller may still pass a range, and a range must cite its source beside it: a datasheet value, a
 measured limit, or the owner's dated words. WHY: the old default, 0.25-2x the as-found gains, cited nothing; on a real friction-dominated
 pendulum whose as-found kd gives ζ 0.24 it held kd under half of what the damping band's floor needs, so a tune delivered nothing (pidtuna
-`6882390`). The oracle cases carry no range either, and the oracle's search grid tops out at the analytic ceiling on the true loop. The
-thresholds and the oracle definition are unchanged.
+`6882390`). The oracle cases carry no range either; the oracle's search needs none (a candidate that breaks an analytic bound on the
+true loop is never played). The thresholds and the oracle definition are unchanged.
