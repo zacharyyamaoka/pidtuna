@@ -1,7 +1,8 @@
 """Demo joints: single-axis servos with plausible hidden truths, for ``ServoSim`` and the ``pidtuna sim`` command.
 
 The joint parameters here are illustrative, not measurements of any specific product. They are round numbers in the regime of a
-small geared servo - plausible hidden truths for the tuner to find, not fits. Output frame, SI.
+small geared servo - plausible hidden truths for the tuner to find, not fits. Output frame, SI. Each description states its board's
+loop and its gearbox's dead band (``described_loop``), as a real one would; the model terms are left for the tune to identify.
 
 - ``lever``: a geared servo (10:1 planetary) on a 0.12 kg.m2 lever with 4 N.m of gravity (more than its 3 N.m cap).
 - ``conveyor``: a belt conveyor as a linear axis (``plants/conveyor_truths.py``).
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from ..analytic import LoopModel, loop_of_truth
 from ..types import Envelope, Gains, Servo
 from .conveyor_truths import conveyor
 from .servo_sim import Truth
@@ -60,11 +62,27 @@ STOP_ALLOCATION_MRAD = {"lever": 4.0}
 NAMES = ("lever", "conveyor")
 
 
+def described_loop(servo: Servo, truth: Truth) -> LoopModel:
+    """The board's loop as its configuration states it - delay, current-loop bandwidth, velocity filter, control rate, one encoder count -
+    and the gearbox datasheet's dead band. No sensor noise: a description states none (the tune's chatter gate measures it).
+
+    WHY a demo states its loop (``pidtuna sim lever`` at pidtuna 5db5ceb): without it the tune could apply neither the gain margin nor one
+    encoder count, and without the gearbox's 1 mrad of backlash its linear-range budget read 116 N.m/rad where the truth's is 90 - it
+    delivered kp 45.7 / kd 2.98, 17.8 % past the linear range on the truth. A real description of a configured board on a catalogue gearbox
+    states both (the oracle cases' descriptions do: ``morphologies.configured_loop``)."""
+
+    loop = loop_of_truth(truth, min(servo.envelope.max_torque_nm, servo.torque_limit_nm))
+    return replace(loop, velocity_noise_rad_s=0.0, backlash_rad=truth.backlash_rad)
+
+
 def demo_joints(*, rigid: bool = False) -> dict[str, tuple[Servo, Truth]]:
-    """The rotary demo joints (the conveyor is ``demo_joint("conveyor")``); ``rigid=True`` drops the gearboxes."""
+    """The rotary demo joints (the conveyor is ``demo_joint("conveyor")``), each describing its board's loop; ``rigid=True`` drops the
+    gearboxes (and with them the dead band the loop states)."""
 
     table = {name: (replace(servo, rotor_per_output=ROTOR_PER_OUTPUT.get(name)), truth) for name, (servo, truth) in _rigid().items()}
-    return table if rigid else {name: (servo, replace(truth, **GEARBOX.get(name, {}))) for name, (servo, truth) in table.items()}
+    if not rigid:
+        table = {name: (servo, replace(truth, **GEARBOX.get(name, {}))) for name, (servo, truth) in table.items()}
+    return {name: (replace(servo, loop=described_loop(servo, truth)), truth) for name, (servo, truth) in table.items()}
 
 
 def demo_joint(name: str, *, gain_scale_range: tuple[float, float] | None = None) -> tuple[Servo, Truth]:
@@ -73,7 +91,7 @@ def demo_joint(name: str, *, gain_scale_range: tuple[float, float] | None = None
 
     if name == "conveyor":
         servo, truth, _ = conveyor(**({} if gain_scale_range is None else {"gain_scale_range": tuple(gain_scale_range)}))
-        return servo, truth
+        return replace(servo, loop=described_loop(servo, truth)), truth
     servo, truth = demo_joints()[name]
     if gain_scale_range is not None:
         servo = replace(servo, envelope=replace(servo.envelope, gain_scale_range=tuple(gain_scale_range)))

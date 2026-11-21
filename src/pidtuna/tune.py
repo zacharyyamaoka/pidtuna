@@ -618,7 +618,8 @@ def tune(
     # where a 1 %-of-travel error saturates, and 2.8 % of its held-out rows did
     origin = servo.envelope.origin_rad or 0.0
     load = model.gravity_cos_nm if model.linear else model.gravity_sin_nm * math.sin(origin) + model.gravity_cos_nm * math.cos(origin)
-    backlash = servo.priors.backlash_rad if servo.priors is not None else 0.0  # the datasheet's dead band: identification cannot see it
+    # the datasheet's dead band (identification cannot see it), wherever the description states it: its model or its loop
+    backlash = max(servo.priors.backlash_rad if servo.priors is not None else 0.0, getattr(servo.loop, "backlash_rad", 0.0) if servo.loop is not None else 0.0)
     kp_linear = linear_range_budget(model, LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin,
                                                  backlash_rad=backlash))  # fmt: skip
     wn_linear = linear_range_wn(model, LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin,
@@ -632,6 +633,27 @@ def tune(
     stated_loop = None if servo.loop is None else replace(
         servo.loop, torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin, backlash_rad=backlash,
         velocity_noise_rad_s=0.0, structural_hz=structural_hz or 0.0, min_damping=objective.damping_band[0])  # fmt: skip
+    # WHY the bounds a description states without its loop are held on every candidate too (``pidtuna sim lever`` before its loop was stated):
+    # the linear range was held only as one bandwidth ceiling placed at the stated damping, so the band's top at that bandwidth (zeta 0.95,
+    # kp + kd wn 130 against a budget of 116 on the identified model) went unchecked and only the saturation gate refused it. The linear
+    # range (the identified load, the cap, the travel, a stated dead band) and the structural mode need no loop; the gain margin and one
+    # encoder count need the board's configured delay, current loop, filter, rate and encoder, so without a stated loop they are not applied
+    bounds_loop = stated_loop if stated_loop is not None else LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin,
+                                                                     backlash_rad=backlash, structural_hz=structural_hz or 0.0)  # fmt: skip
+    unstated_rules = () if stated_loop is not None else ("gain margin", "quantization")
+    if stated_loop is None:
+        unapplied = ("No loop stated (the servo's loop is None), so the stability bounds were not applied: the gain margin with the loop's delay, "
+                     "current loop and velocity filter, and one encoder count against the torque cap. Each needs the board's configuration - its "
+                     "delay, current-loop bandwidth, velocity filter, control rate and encoder resolution - which only the description can state. "
+                     "Stability rests on the sweep's own ringing onset, backed off by the gain margin; the linear range, the damping band and the "
+                     "structural mode were held on the identified model, and the velocity-noise budget by the live chatter gate.")
+        if not backlash:
+            # WHY say so (``pidtuna sim lever`` with no loop): its gearbox's unstated 1 mrad turned a 3 mrad span into 4, and the linear range the
+            # tune held (116 N.m/rad) was 28 % above the truth's (90) - the delivered gains broke it by 17.8 % while passing every bound it computed
+            unapplied += (" No gearbox dead band is stated either (the model's or the loop's backlash), so the linear range assumes the gears have "
+                          "none; backlash shrinks it.")
+        log(f"  {unapplied}")
+        note(unapplied)
     rules: dict[float, float] = {}
 
     def light() -> PlantModel:
@@ -794,15 +816,16 @@ def tune(
         return [f"damping {zeta:.2f}{spread} outside the objective's band {objective.damping_band[0]:g}-{objective.damping_band[1]:g} less its {DAMPING_SPARE:.0%} spare ({band_low:.3g}-{band_high:.3g})"]
 
     def outside_bounds(controller: Controller) -> list[str]:
-        """Every analytic bound but the damping (``outside_band`` holds that) on the identified model and the stated loop; as found exempt."""
+        """Every analytic bound but the damping (``outside_band`` holds that) on the identified model and the stated loop - without a stated
+        loop, the ones that need none (the linear range, the structural mode); as found exempt."""
 
-        if stated_loop is None or (controller.gains.kp, controller.gains.kd) == (baseline.gains.kp, baseline.gains.kd):
+        if (controller.gains.kp, controller.gains.kd) == (baseline.gains.kp, baseline.gains.kd):
             return []
         # a hair under the gains: a grid point placed exactly on a bound (the deploy ceiling is that bound) must not fail it by rounding
         nudged = replace(controller.gains, kp=controller.gains.kp * (1 - 1e-6), kd=controller.gains.kd * (1 - 1e-6))
-        failed = [rule for rule, ok in limits(light(), stated_loop, nudged, margin=objective.gain_margin * (1.0 + GAIN_MARGIN_SPARE), min_damping=band_low).items()
-                  if not ok and rule != "damping"]  # fmt: skip
-        return [f"breaks the {', '.join(failed)} bound on the identified loop"] if failed else []
+        failed = [rule for rule, ok in limits(light(), bounds_loop, nudged, margin=objective.gain_margin * (1.0 + GAIN_MARGIN_SPARE), min_damping=band_low).items()
+                  if not ok and rule != "damping" and rule not in unstated_rules]  # fmt: skip
+        return [f"breaks the {', '.join(failed)} bound on the identified {'loop' if stated_loop is not None else 'model'}"] if failed else []
     if reachable < band_low - 1e-3:
         kd_needed = max(0.0, 2.0 * band_low * wn_found * model.inertia_kg_m2 - model.viscous_nm_s_rad)
         scale = kd_needed / baseline.gains.kd if baseline.gains.kd > 0 else math.inf
@@ -987,6 +1010,7 @@ def tune(
         wn_max=wn_deploy,  # the arm check's ceiling: the highest any damping in the band allows
         kd_ceiling=kd_cap,
         linear_range_budget=kp_linear,
+        stability_bounds_applied=stated_loop is not None,  # the gain margin and one encoder count need the board's stated loop
         structural_hz=structural_hz,
         structural_source=structural_source,
         sweep_stop=sweep_stop,

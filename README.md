@@ -102,6 +102,9 @@ deployed:  fine_tune(servo, deployed, logs, twin) → drift, a twin trust region
   range) and the live gates (ringing, chatter, saturation, crossings). The sweep stops at the first ringing hold and deploys from the
   last quiet rung, and a pick that does not beat the as-found gains on held-out tapes is not taken. `Envelope.gain_scale_range` /
   `kd_scale_range` still take a range for a limit that has a source (a datasheet value, a measured limit) - name it beside the range.
+  The gain margin and one encoder count need the board's configured loop (`Servo.loop`: delay, current loop, velocity filter, rate,
+  encoder); without one they are not applied and the result says so in its notes. The linear range, the damping band and the structural
+  mode are held on every candidate either way. The demo joints state their loop and their gearbox's backlash, as a real description would.
 - **Arms** (`arm.py`): joints tuned tip to base, then every joint moving together; a joint that rings, saturates or tracks worse
   with the whole arm moving backs off, and the arm never ends with a joint worse than as found.
 

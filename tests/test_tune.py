@@ -348,6 +348,9 @@ def test_the_gap_above_an_admissible_as_found_is_bisected_too():
     only as found was admissible, the gap search saw no admissible candidate to start from, and the tune came back as found (regret 3.2)."""
 
     servo, truth = demo_joint("lever", gain_scale_range=(0.5, 30.0))
+    # the description the stub's window was set against: no stated loop or backlash, so the deploy ceiling (wn 19.9) puts the grid's top level
+    # past the window's 2.2x - with the demo's loop and 1 mrad of backlash it sits at wn 17.3, inside the window, and there is no gap to bisect
+    servo = replace(servo, loop=None)
     result = tune(servo, _PassesOnlyBetweenTheGridLevels(ServoSim(servo, truth)), Objective(repeats=1), feedforward=None, oracle=False)
     brackets = [event for event in result.log.find(stage="refine", kind="candidate") if event.data.get("pass") == "bracket"]
     assert brackets, result.notes
