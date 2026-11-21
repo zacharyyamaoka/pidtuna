@@ -432,7 +432,7 @@ The earlier a4 page said 26 of 26, and that was wrong in the way that matters: <
 <div class="card"><b>Round 6 → coordinated check</b> <span class="muted mono">9997809</span>
 <ul><li>In the coordinated arm check, a joint that is pushed by its partner is not counted as ringing.</li></ul></div>
 <div class="card"><b>Amendment 2</b> <span class="muted mono">83e64eb</span>
-<ul><li>A multi-joint joint also passes if its cost on the true plant is within 15 % of the closed form's. A joint should not be asked to beat perfect knowledge. This was an autopicked default, <b>not Zach's call</b>. Undo: <code>git revert 83e64eb</code>.</li></ul></div>
+<ul><li>A multi-joint joint also passes if its cost on the true plant is within 15 % of the closed form's. A joint should not be asked to beat perfect knowledge. This was an autopicked default, <b>not the owner's call</b>. Undo: <code>git revert 83e64eb</code>.</li></ul></div>
 <div class="card"><b>Round 7 → each damping gets its own ceiling</b> <span class="muted mono">66083d0 · 3be53b5</span>
 <ul><li>Each damping ratio has its own gain-margin ceiling instead of one pooled ceiling. A pooled J that falls outside what the tapes' own fits show becomes an <b>inertia interval</b> (opened only past a 5 % gap to the tapes' own fits).</li></ul></div>
 <div class="card"><b>Round 8 → 1 kHz telemetry: tried, not kept</b> <span class="muted mono">branch exp/finger-1khz</span>
@@ -527,7 +527,7 @@ The earlier a4 page said 26 of 26, and that was wrong in the way that matters: <
 <li><b>The first real pendulum tune with v2</b>, with a feed-forward passed in. Next; needs the rig.</li>
 <li><b>Website fixes</b> (degrees on /simulator/, the landing legend's contrast) and a re-capture of the preview media on a8.</li>
 </ul>
-<h3 class="warn">Needs Zach</h3>
+<h3 class="warn">Needs the owner</h3>
 <ul><li><b>The first push of pidtuna.</b> It makes the repo public, and nothing undoes that. <b>Recommendation: push now.</b> The only open FAIL is a conservative one (admissible, 0.002 over the limit), and nothing in this page blocks a public v2; the README should say that multi-joint robots are graded with amendment 2.</li></ul>
 <h3>Deliberately not done</h3>
 <ul><li>No push, no change to {esc(CONTEXT['stack'])}, no edit to any gallery or to the test, no merge of <code>exp/finger-1khz</code>. No audit was run, because none was asked for.</li></ul>
