@@ -8,6 +8,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from pidtuna import gains as gainlib
 from pidtuna import tapes
 from pidtuna.finetune import fine_tune
 from pidtuna.identify import identify
@@ -308,13 +309,22 @@ class _SaturatesTheHeldOutPick:
 def test_a_pick_refused_on_held_out_falls_back_to_the_next_softer_candidate():
     """The simulated linear actuator: the pick saturated 1.9 % on the evaluation tapes and 2.5 % on held-out, and verify, holding only the
     pick, the analytic start and as found, fell back to the start 2.3x softer than candidates that had passed. A softer runner-up plays
-    too, so a pick at a gate's edge falls back one step, not all the way."""
+    too, so a pick at a gate's edge falls back one step, not all the way.
+
+    WHY the description's nominal feed-forward, not none (pidtuna 74adaaf, gravity's spring counted in every bound): with none the PD
+    carries the lever's gravity, every stop sags by it, and kp = J wn^2 - k left the grid's softer levels 3.9 N.m/rad lower - the 0.8 x
+    ceiling level (kp 19.1, was 22.0) stopped at 78.2 mrad against as found's 75.9, so no candidate softer than the pick passed the
+    refine and verify fell back to as found: the premise below (a softer runner-up to fall back to) did not hold. With gravity fed
+    forward, as any caller holding a lever's description would, stops are the friction band's and the softer levels pass."""
+
+    from conftest import NOMINAL_LEVER
 
     servo, truth = demo_joint("lever", gain_scale_range=(0.5, 6.0))
     # kd may go further than kp, so every candidate can reach the objective's damping band (a runner-up outside it is refused)
     servo = replace(servo, envelope=replace(servo.envelope, kd_scale_range=(0.5, 40.0)))
     plant = _SaturatesTheHeldOutPick(ServoSim(servo, truth))
-    result = tune(servo, plant, Objective(repeats=1), feedforward=None, oracle=False)
+    feedforward = NOMINAL_LEVER.feedforward()
+    result = tune(servo, plant, Objective(repeats=1), feedforward=feedforward, oracle=False)
     gains = result.gains[servo.name]
     picks = result.log.find(stage="refine", kind="pick")
     assert picks and picks[-1].gains != servo.gains  # the premise: the refine picked something
@@ -329,7 +339,7 @@ def test_a_pick_refused_on_held_out_falls_back_to_the_next_softer_candidate():
 
     assert RUNNERS_UP >= 2
     twice = _SaturatesTheHeldOutPick(ServoSim(servo, truth), labels=("tuned", "runner-up ("))
-    result = tune(servo, twice, Objective(repeats=1), feedforward=None, oracle=False)
+    result = tune(servo, twice, Objective(repeats=1), feedforward=feedforward, oracle=False)
     finals = {event.label: event for event in result.log.find(stage="verify", kind="final")}
     refused = {event.gains for event in finals.values() if event.gates["rejected"]}
     assert result.gains[servo.name] not in refused, (list(finals), result.notes)
@@ -571,21 +581,58 @@ def test_no_refine_candidate_outside_the_band_is_admissible():
     assert all(any("outside the objective's band" in reason for reason in event.gates["rejected"]) for event in outside)
 
 
+class _SaturatesThePicksHeldOutMoves:
+    """A ServoSim on which the refine's pick (the controller ``tune`` labels "tuned") asks for the cap on 3 % of every held-out tape's rows,
+    all while the reference moves: its held-out saturation tips just past the gate and nothing else changes - not the motion, not the
+    stops, not the chatter (which reads the holds)."""
+
+    torque_sample_phase = 0.0
+    SHARE = 0.03
+
+    def __init__(self, sim, held_out_seed):
+        self.sim, self.servo, self.held_out_seed = sim, sim.servo, held_out_seed
+
+    def with_seed(self, seed):
+        return _SaturatesThePicksHeldOutMoves(self.sim.with_seed(seed), self.held_out_seed)
+
+    def run(self, tape, controller):
+        trace = self.sim.run(tape, controller)
+        if controller.label == "tuned" and tape.name.endswith(f"-s{self.held_out_seed}"):
+            moving = np.nonzero(np.abs(trace.qd_target) > 1e-9)[0][: int(math.ceil(self.SHARE * len(trace.t)))]
+            tau = trace.tau_nm.copy()
+            tau[moving] = np.where(tau[moving] < 0.0, -trace.torque_cap_nm, trace.torque_cap_nm)
+            trace = replace(trace, tau_nm=tau)
+        return trace
+
+    def run_many(self, jobs):
+        return [self.run(tape, controller) for tape, controller in jobs]
+
+
 def test_a_pick_refused_on_held_out_for_saturation_alone_is_bisected_down_toward_the_runner_up():
-    """The lever under description seed 0, held-out seed 2: the pick at the linear-range ceiling (wn 15.7) saturates 2.1 % of its held-out
-    rows against the 2 % gate, and verify used to fall a whole level to the runner-up at wn 11.4. It bisects wn between the two instead -
+    """The lever under description seed 0, held-out seed 2 (pidtuna 99ef82c): the pick at the linear-range ceiling (wn 15.7) saturated 2.1 %
+    of its held-out rows against the 2 % gate, and verify used to fall a whole level to the runner-up at wn 11.4. It bisects wn between the two instead -
     each probe through the search's gates on the evaluation tapes first, held-out only as its final check - and delivers the highest wn
-    that passes."""
+    that passes.
+
+    WHY the plant adds the saturation, and held-out seed 5 (pidtuna 0400d98): with the lever's kinetic Coulomb read above its Stribeck
+    hump its linear-range ceiling rose (73.8 -> 83.5 N.m/rad), and the pick there (wn 16.7) passes held-out seed 2, as it does seeds 3-20;
+    where it tipped over by itself (description seed 1, held-out 4 and 15) no runner-up had passed to bisect toward. So only the pick's
+    own held-out run asks for the cap, on 3 % of its moving rows - its saturation past the gate, every other score its own - and the
+    bisection's probes play the real lever. On held-out seed 5 the first runner-up (wn 12.7) saturates 2.3 % by itself, so verify
+    would fall two levels, to the second at wn 9.5; on seeds 1, 3 and 6 that runner-up passes and, at zeta 0.95, costs less than any
+    probe at the pick's zeta 0.68 below it - it is rightly delivered there, and no bisection result is. WHY the model's own wn: since
+    74adaaf the identified model carries gravity's spring, wn = sqrt((kp + k) / J)."""
 
     from pidtuna.plants.morphologies import case
 
     lever = case("lever", description_seed=0)
-    tuning = tune(lever.servo, lever.plant, lever.objective, feedforward=lever.feedforward, seed=lever.seed, oracle=False, held_out_seed=2)
+    plant = _SaturatesThePicksHeldOutMoves(lever.plant, held_out_seed=5)
+    tuning = tune(lever.servo, plant, lever.objective, feedforward=lever.feedforward, seed=lever.seed, oracle=False, held_out_seed=5)
     finals = tuning.log.find(stage="verify", kind="final")
     pick = next(event for event in finals if event.label == "tuned")
     assert pick.gates["rejected"] and all(reason.startswith("saturates") for reason in pick.gates["rejected"])
     model = tuning.models["lever"]
-    wn_of = lambda gains: math.sqrt(gains.kp / model.inertia_kg_m2)  # noqa: E731 (the identified model carries no stiffness)
+    wn_of = lambda gains: gainlib.bandwidth_of(gains, model)[0]  # noqa: E731
     runner_up = max((event for event in finals if event.label.startswith("runner-up") and not event.gates["rejected"]), key=lambda event: wn_of(event.gains))
     probes = [event for event in finals if event.label.startswith("saturation bisection")]
     assert probes and all(wn_of(runner_up.gains) < wn_of(event.gains) < wn_of(pick.gains) for event in probes)
