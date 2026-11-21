@@ -495,7 +495,7 @@ def tune(
             f"[{model.source}, cond {model.condition:.0f}, {model.rows} rows]")
         record.record("identify", name, "model", label, data={"inertia_kg_m2": model.inertia_kg_m2, "viscous_nm_s_rad": model.viscous_nm_s_rad,
                                                               "coulomb_nm": model.coulomb_nm, "gravity_nm": model.gravity_nm, "source": model.source,
-                                                              "condition": model.condition, "rows": model.rows})  # fmt: skip
+                                                              "condition": model.condition, "rows": model.rows, "stiffness_nm_rad": model.stiffness_nm_rad})  # fmt: skip
 
     model_event("identified at the as-found gains")
     seed = gainlib_seed(seed, servo, log)
@@ -584,6 +584,17 @@ def tune(
         log(f"  structural mode {structural_hz:.3g} Hz ({structural_source}; datasheet {servo.structural_hz:.3g} Hz)")
         record.record("identify", name, "structural mode", f"structural mode {structural_hz:.3g} Hz ({structural_source})",
                       data={"hz": structural_hz, "source": structural_source, "datasheet_hz": servo.structural_hz, "band_hz": [low_hz, high_hz]})  # fmt: skip
+    spring_nm_rad = model.gravity_stiffness_at(servo.envelope.origin_rad or 0.0)
+    if spring_nm_rad and not model.source.startswith("prior"):
+        # WHY gravity's spring about the operating pose (``pidtuna sim lever`` on its stated loop): the fit carries gravity as g_s sin q +
+        # g_c cos q but no spring, and about the origin gravity adds k_g = dG/dq to kp in the error dynamics - every damping the tune held
+        # (the band, the grid's zetas, the bounds at each damping) read (kd + b) / (2 sqrt(kp J)) where the joint runs (kd + b) / (2 sqrt((kp +
+        # k_g) J)): its zeta 0.68 grid point, admissible on the model, sat at zeta 0.61 on the truth, 6 % under the band's 0.65 floor. The
+        # description's model and the oracle's truth linearise gravity there too (morphologies.described_single, oracle.true_model); a prior's
+        # stiffness already states its spring, so a model that fell back to priors is left as it is
+        model = replace(model, stiffness_nm_rad=model.stiffness_nm_rad + spring_nm_rad)
+        log(f"  gravity's spring about the origin: {spring_nm_rad:.4g} N.m/rad, counted in every damping, bound and gate")
+        model_event(f"gravity's spring about the origin ({spring_nm_rad:.4g} N.m/rad) in every damping, bound and gate")
     wn_found, zeta_found = gainlib.bandwidth_of(baseline.gains, model)
     log(f"  as found: wn {wn_found:.3g} rad/s, zeta {zeta_found:.2f}")
 
