@@ -213,22 +213,30 @@ class PlantModel:
 class Envelope:
     """Everything the tuner may do to the joint. Every tape it plans stays inside; a plant refuses what does not.
 
-    ``gain_scale_range`` bounds every gain tried, relative to the servo's as-found gains (0.25-2x by default): a session never
-    strays further than that from gains known to be safe. Writing a pick widens the next one.
+    ``gain_scale_range``: an optional bound on every gain tried, relative to the servo's as-found gains (low, high). None (the default)
+    bounds nothing relative: the gains are held by the analytic bounds (gain margin with the loop's delay, the velocity-noise budget,
+    one encoder count against the torque cap, a third of the structural mode, the linear range) and the live gates (ringing, chatter,
+    saturation, crossings). A range is a cap on the joint's capability, so a caller who passes one names its source beside it: a
+    datasheet value, a measured limit, or the owner's dated words.
     """
 
     travel_rad: float = 0.3
     max_speed_rad_s: float = 1.0
     max_torque_nm: float = 1.0
     origin_rad: float | None = None
-    gain_scale_range: tuple[float, float] = (0.25, 2.0)
-    # kd's own guard (relative to the as-found kd); None = ``gain_scale_range``. WHY separate: a board flashed with a token kd
-    # (0.01 N.m.s/rev) and a working kp cannot reach a damped loop inside one shared scale without also allowing a kp far above
-    # anything the hardware has shown it tolerates; kp's ceiling is evidence about the structure, kd's about the noise budget.
+    # WHY None (the owner's rule: "no artifical gaurds, we want to use things to the maximum of their datasheet"): the old default,
+    # 0.25-2x the as-found gains, cited nothing - on a friction-dominated pendulum at zeta 0.24 it held kd under half of what the
+    # objective's damping band needs, and the tune delivered nothing
+    gain_scale_range: tuple[float, float] | None = None
+    # kd's own range (relative to the as-found kd); None = ``gain_scale_range``. A range needs a source, as above. WHY separate: a board
+    # flashed with a token kd (0.01 N.m.s/rev) and a working kp cannot reach a damped loop inside one shared scale without also allowing
+    # a kp far above what the caller's source allows; kp's ceiling is evidence about the structure, kd's about the noise budget.
     kd_scale_range: tuple[float, float] | None = None
 
     @property
-    def kd_range(self) -> tuple[float, float]:
+    def kd_range(self) -> tuple[float, float] | None:
+        """kd's relative range, or None: no relative bound on kd."""
+
         return self.kd_scale_range or self.gain_scale_range
 
 
@@ -276,9 +284,13 @@ class Servo:
         return replace(self, gains=gains)
 
     def gain_bounds(self) -> tuple[tuple[float, float], tuple[float, float]]:
-        low, high = self.envelope.gain_scale_range
-        kd_low, kd_high = self.envelope.kd_range
-        return (self.gains.kp * low, self.gains.kp * high), (self.gains.kd * kd_low, self.gains.kd * kd_high)
+        """((kp low, kp high), (kd low, kd high)) any gain tried must sit inside: the envelope's relative range times the as-found gains,
+        or (0, inf) where it sets none."""
+
+        def bounds(value: float, scale: tuple[float, float] | None) -> tuple[float, float]:
+            return (0.0, math.inf) if scale is None else (value * scale[0], value * scale[1])
+
+        return bounds(self.gains.kp, self.envelope.gain_scale_range), bounds(self.gains.kd, self.envelope.kd_range)
 
 
 @dataclass(frozen=True)

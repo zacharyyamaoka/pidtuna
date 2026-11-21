@@ -2,13 +2,14 @@
 tapes it was not chosen on - every run under the caller's feed-forward, held fixed.
 
 The pipeline: closed-form starting gains from an identified dynamics model, Ziegler-Nichols' "turn it up until it oscillates, then back
-off" done automatically and safely (one guarded rung at a time, stop at the first sign of ringing), then an optimization
+off" done automatically and safely (one rung at a time, stop at the first sign of ringing), then an optimization
 whose objective is the acceptance gates rather than a hand-picked metric.
 
 1. identify   ~60 s of excitation at the as-found gains -> J and b (``identify.identify``; the fit's Coulomb and gravity are nuisance
               terms that keep J and b unbiased and ease the tapes - never a feed-forward).
-2. sweep      steps at rising bandwidth wn (kp = J wn^2, kd from zeta) until a hold rings, the response overshoots like
-              zeta < 0.35, or the gain guard is reached. Deploy at most wn_onset / sqrt(gain_margin) (kp halved: 6 dB).
+2. sweep      steps at rising bandwidth wn (kp = J wn^2, kd from zeta) until a hold rings, chatters or crosses, or the climb meets
+              the analytic ceiling (the cited bounds on the identified model and the stated loop; a caller's gain range, when the
+              servo sets one). Deploy at most wn_onset / sqrt(gain_margin) (kp halved: 6 dB).
 3. refine     a (wn, zeta) grid on the evaluation tapes, plus the analytic seed.
 4. verify     the as-found gains and the pick on HELD-OUT tapes (another seed): the before/after the report shows.
               A pick that does not beat the as-found gains there by ``min_improvement`` is not taken.
@@ -206,17 +207,18 @@ def evaluate(plant: Plant, controllers: Sequence[Controller], tape_set: Sequence
 
 def sweep(
     plant: Plant, servo: Servo, model: PlantModel, objective: Objective, *, wn_start: float, ringing_mrad: float, chatter_nm: float, log: Log = _quiet,
-    feedforward: Feedforward | None = None, record: TuningLog | None = None,
+    feedforward: Feedforward | None = None, record: TuningLog | None = None, wn_cap: float = math.inf,
 ) -> tuple[list[dict[str, Any]], float | None, str, dict[str, float | None]]:
-    """Raise wn one guarded rung at a time on the step tape until the first sign of ringing (or the guard), every rung under
-    ``feedforward`` (None: none). Each rung is recorded to ``record`` as it plays.
+    """Raise wn one rung at a time on the step tape until the first sign of ringing, or until the climb meets ``wn_cap`` (the analytic
+    ceiling: the cited bounds on the identified model) or the servo's gain range where it sets one; every rung under ``feedforward``
+    (None: none). Each rung is recorded to ``record`` as it plays.
 
     Returns (rows, wn of the first ringing rung or None, why the sweep stopped, limits). If the starting rung already rings the
     sweep walks DOWN instead, so a joint delivered with oscillating factory gains is also handled.
 
     A rung that stops on chatter alone, grown like kd (``chatter_is_noise``), caps kd at the last quiet rung's (``limits["kd_cap"]``) and
-    the climb goes on with kd held there until a rung rings, the guard, or damping would fall below the objective's band (``limits["wn_damping"]``,
-    the last rung above it). The capped rung replays at once; the chatter row stays, marked ``superseded``.
+    the climb goes on with kd held there until a rung rings, the ceiling, or damping would fall below the objective's band
+    (``limits["wn_damping"]``, the last rung above it). The capped rung replays at once; the chatter row stays, marked ``superseded``.
     """
 
     zeta = objective.damping_ratio
@@ -225,7 +227,11 @@ def sweep(
     min_damping = objective.damping_band[0]
     ff = feedforward if feedforward is not None else Feedforward(linear=servo.linear)
     step_tape = tapes.within_torque(tapes.steps(servo), servo, model)
-    ceiling, floor = gainlib.wn_ceiling(model, servo), gainlib.wn_floor(model, servo)
+    # WHY the analytic ceiling bounds the climb (the owner's rule: no capability cap without a source): with no relative gain range the
+    # climb is held only by the cited analytic bounds and by what the rungs themselves show (ringing, chatter, crossings, an abort)
+    guard_ceiling, floor = gainlib.wn_ceiling(model, servo), gainlib.wn_floor(model, servo)
+    ceiling = min(guard_ceiling, wn_cap)
+    top = "the servo's gain range" if guard_ceiling <= wn_cap else "the analytic ceiling"
     rows: list[dict[str, Any]] = []
     limits: dict[str, float | None] = {"kd_cap": None, "wn_damping": None}
 
@@ -271,10 +277,10 @@ def sweep(
             wn /= SWEEP_STEP
             if not rung(wn)["rings"]:
                 return rows, wn * SWEEP_STEP, "rang at the start; walked down to the first quiet rung", limits
-        return rows, wn, "rings even at the gain guard's floor", limits
+        return rows, wn, "rings even at the lowest rung walked down to", limits
     while len(rows) < SWEEP_MAX_RUNGS:
         if wn >= ceiling * (1 - 1e-9):
-            return rows, None, "reached the gain guard without ringing", limits
+            return rows, None, f"reached {top} without ringing", limits
         if wn >= damped_until() * (1 - 1e-9):
             limits["wn_damping"] = wn
             return rows, None, f"kd held at the noise budget: damping would fall below {min_damping}", limits
@@ -316,8 +322,8 @@ def identification_scale(servo: Servo, model: PlantModel, gains: Gains | None = 
     """Gain scale (kp and kd alike) of ``gains`` (default the as-found ones) at which to identify: 1 unless the loop is too fast
     for the command rate to see.
 
-    Lowest it goes: the gain guard's floor (relative to the as-found gains), and never so soft that gravity would sag the joint a
-    quarter of its travel.
+    Lowest it goes: the servo's gain range's floor where it sets one, and never so soft that gravity would sag the joint a quarter of
+    its travel.
     """
 
     gains = gains or servo.gains
@@ -330,7 +336,7 @@ def identification_scale(servo: Servo, model: PlantModel, gains: Gains | None = 
     if wn_dt <= MAX_IDENT_WN_DT or gains.kp <= 0:
         return 1.0
     (kp_low, _), (kd_low, _) = servo.gain_bounds()
-    # the guard's floor for kp AND kd: the probe scales both, and a kd under the guard is a run the plant refuses
+    # the range's floor for kp AND kd (0 without one): the probe scales both, and a kd under a range is a run the plant refuses
     floor = max(kp_low / gains.kp, kd_low / gains.kd if gains.kd > 0 else 0.0)
     sag_floor = model.gravity_nm / (0.25 * servo.envelope.travel_rad * gains.kp)
     return min(1.0, max((MAX_IDENT_WN_DT / wn_dt) ** 2, floor, sag_floor))
@@ -341,7 +347,7 @@ def item_cost(controller: Controller, passing: Sequence[tuple[float, Controller,
 
 
 def gainlib_seed(seed: Gains | None, servo: Servo, log: Log) -> Gains | None:
-    """The seed held inside the servo's guard (an analytic point may ask for more than a session may try), PD only in the board's spelling."""
+    """The seed held inside the servo's gain range where it sets one, PD only in the board's spelling."""
 
     if seed is None:
         return None
@@ -349,7 +355,7 @@ def gainlib_seed(seed: Gains | None, servo: Servo, log: Log) -> Gains | None:
         raise TypeError(f"a seed is PD Gains (analytic.analytic_controller's first value), got {type(seed).__name__}")
     clipped = gainlib.clip(gainlib.pd_of(seed, servo), servo)
     if (clipped.kp, clipped.kd) != (seed.kp, seed.kd):
-        log(f"  analytic seed kp {seed.kp:.4g} kd {seed.kd:.4g} clipped to the guard: kp {clipped.kp:.4g} kd {clipped.kd:.4g}")
+        log(f"  analytic seed kp {seed.kp:.4g} kd {seed.kd:.4g} clipped to the servo's gain range: kp {clipped.kp:.4g} kd {clipped.kd:.4g}")
     return clipped
 
 
@@ -443,7 +449,8 @@ def tune(
     (kp_low, kp_high), (kd_low, kd_high) = servo.gain_bounds()
     record.record("tune", name, "start", f"{name}: tune kp and kd under a held feed-forward ({describe(ff)})", gains=servo.gains,
                   data={"axis": servo.axis, "feedforward": describe(ff), "objective": asdict(objective), "command_rate_hz": servo.command_rate_hz,
-                        "torque_cap_nm": min(servo.envelope.max_torque_nm, servo.torque_limit_nm), "guard": {"kp": [kp_low, kp_high], "kd": [kd_low, kd_high]},
+                        "torque_cap_nm": min(servo.envelope.max_torque_nm, servo.torque_limit_nm),
+                        "guard": None if servo.envelope.gain_scale_range is None and servo.envelope.kd_range is None else {"kp": [kp_low, kp_high], "kd": [kd_low, kd_high]},
                         "travel_rad": servo.envelope.travel_rad})  # fmt: skip
 
     log(f"{name}: identify ({sum(tapes.duration_s(tape) for tape in tapes.identification(servo)):.0f} s of excitation at the as-found gains)")
@@ -455,7 +462,7 @@ def tune(
     # WHY calibrate a delay per joint (a real geared joint): J read from torque falls as kd rises unless the state/torque
     # delay is modelled; the same chirp at two kd values (kp alike) is the measurement - kd-independence is the criterion
     chirp = next(tape for tape in ident_tapes if tape.kind == "chirp")
-    low, high = servo.envelope.kd_range
+    low, high = servo.envelope.kd_range or (0.0, math.inf)
     soft_kd, stiff_kd = max(low, DELAY_KD_SCALES[0]), min(high, DELAY_KD_SCALES[1])
     # WHY an anchor before each chirp: a chirp plays around wherever the joint is, and a geared servo walked ~41 mrad per relative
     # repeat; a no-motion waypoint tape first moves it to the absolute origin
@@ -490,7 +497,7 @@ def tune(
     model_event("identified at the as-found gains")
     seed = gainlib_seed(seed, servo, log)
     if seed is not None:
-        record.record("analytic", name, "seed", "analytic seed (in the guard, the board's spelling)", gains=seed)
+        record.record("analytic", name, "seed", "analytic seed (in the servo's gain range, the board's spelling)", gains=seed)
     ident_gains = baseline.gains
     barely = not model.source.startswith("prior") and model.rows < MIN_TRUSTED_ROWS
     if seed is not None and (model.source.startswith("prior") or barely):
@@ -605,24 +612,10 @@ def tune(
             log(f"  gravity held over the reach, measured: {wider.gravity_reach_nm:.3g} (more than the fit says)")
             model = replace(model, gravity_reach_nm=wider.gravity_reach_nm)
 
-    log(f"{name}: bandwidth sweep at zeta {objective.damping_ratio}")
-    wn_seed = gainlib.bandwidth_of(seed, model)[0] if seed else None
-    sweep_rows, wn_onset, sweep_stop, sweep_limits = sweep(plant, servo, model, objective, wn_start=wn_seed or wn_found, ringing_mrad=ringing_mrad,
-                                                           chatter_nm=chatter_nm, log=log, feedforward=ff, record=record)  # fmt: skip
-    kd_cap = sweep_limits["kd_cap"]
-    ceiling = gainlib.wn_ceiling(model, servo)
-    # WHY from the last QUIET rung, not the first ringing one (the delayed-joint oracle): at ~100 Hz rows a
-    # 30-60 Hz instability is only seen once it has started, one rung past the true limit; halving kp from the rung before it
-    # keeps the deployed gain margin >= gain_margin against the real boundary
-    quiet = [row["wn"] for row in sweep_rows if not row["rings"] and (wn_onset is None or row["wn"] < wn_onset)]
-    wn_quiet = max(quiet) if quiet else (wn_onset or ceiling) / SWEEP_STEP
-    # WHY no margin when only the torque chattered (a real geared joint at 2x kd): chatter is a noise limit (the kd buzz), not
-    # an approach to instability; the last quiet rung is itself the limit, and halving kp below it threw away the as-found gains
-    noise_only = bool(wn_onset) and chatter_is_noise(sweep_rows)
-    wn_max = min(wn_quiet / (1.0 if noise_only else math.sqrt(objective.gain_margin)), ceiling) if wn_onset else min(sweep_limits["wn_damping"] or ceiling, ceiling)
-    # WHY the linear-range bound here too (contract amendment 1: the ideal obeys every analytic bound, so must the pick): it needs only the
-    # identified load and the servo's cap and travel. The linear actuator's sweep met no ringing up to its guard and delivered kp 2.04e5 N/m,
-    # 1.4x past where a 1 %-of-travel error saturates, and 2.8 % of its held-out rows did
+    # the analytic bounds on the identified model and the board's stated loop, before the sweep: they bound its climb and the deploy alike
+    # WHY the linear-range bound (contract amendment 1: the ideal obeys every analytic bound, so must the pick): it needs only the identified
+    # load and the servo's cap and travel. The linear actuator's sweep met no ringing up to its guard and delivered kp 2.04e5 N/m, 1.4x past
+    # where a 1 %-of-travel error saturates, and 2.8 % of its held-out rows did
     origin = servo.envelope.origin_rad or 0.0
     load = model.gravity_cos_nm if model.linear else model.gravity_sin_nm * math.sin(origin) + model.gravity_cos_nm * math.cos(origin)
     backlash = servo.priors.backlash_rad if servo.priors is not None else 0.0  # the datasheet's dead band: identification cannot see it
@@ -630,35 +623,16 @@ def tune(
                                                  backlash_rad=backlash))  # fmt: skip
     wn_linear = linear_range_wn(model, LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin,
                                                  backlash_rad=backlash), objective.damping_ratio) if 0 < kp_linear < math.inf else math.inf  # fmt: skip
-    if wn_linear < wn_max:
-        wn_max = wn_linear
-        sweep_stop += f"; the linear range binds first (kp + kd wn <= {kp_linear:.4g})"
-    if structural_hz and 2 * math.pi * structural_hz / 3.0 < wn_max:
-        wn_max = 2 * math.pi * structural_hz / 3.0  # the analytic stage's rule: a third of the first structural mode
-        sweep_stop += f"; a third of the {structural_source} structural mode ({structural_hz:.3g} Hz) binds first"
+    wn_structural = 2 * math.pi * structural_hz / 3.0 if structural_hz else math.inf  # the analytic stage's rule: a third of the first structural mode
     # WHY every analytic bound on the identified model and the board's stated loop (the simulated hands): with only the sweep and the linear
     # range, fingers whose sweep never rang came back at 2-6x under the objective's gain margin and 2-3x past one encoder count's share of
     # the cap on the truth - rules the oracle's search obeys, so their regret read negative. The same ``analytic.limits`` the closed form
     # and the search hold (gain margin with the loop's delay, current loop and filter; one encoder count; the structural mode; the linear
     # range), on what the tune identified; the board's configuration is stated, not identified (``Servo.loop``)
-    stated_loop = None
-    wn_measured = wn_max  # the sweep's, the linear range's and the structural mode's ceiling: the same at every damping
-
-    def ceiling_at(zeta: float) -> float:
-        """The deploy ceiling at ``zeta``: the measured one, and the analytic bounds at that damping. WHY per damping (hand_6, f1_j0): the
-        gain margin allows a higher bandwidth at a lower damping - wn 306 at zeta 0.68 where 0.8 stops at 283 on the same model - and the
-        oracle's search sat there (zeta 0.70, kp 35 against the 26 delivered); one ceiling at the stated zeta capped every damping."""
-
-        if stated_loop is None:
-            return wn_measured
-        key = round(zeta, 4)
-        if key not in ceilings:
-            # held at the light end of the inertia (the gain margin's worse side): gains placed on the model at (wn, zeta) are, on a joint
-            # r = sqrt(J / J_light) times lighter in wn terms, at (r wn, r zeta)
-            ratio = math.sqrt(model.inertia_kg_m2 / light().inertia_kg_m2)
-            bound = max_bandwidth(light(), stated_loop, zeta=zeta * ratio, margin=objective.gain_margin * (1.0 + GAIN_MARGIN_SPARE))[0] / ratio
-            ceilings[key] = min(wn_measured, bound)
-        return ceilings[key]
+    stated_loop = None if servo.loop is None else replace(
+        servo.loop, torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin, backlash_rad=backlash,
+        velocity_noise_rad_s=0.0, structural_hz=structural_hz or 0.0, min_damping=objective.damping_band[0])  # fmt: skip
+    rules: dict[float, float] = {}
 
     def light() -> PlantModel:
         return model if inertia_low is None else replace(model, inertia_kg_m2=inertia_low)
@@ -666,12 +640,59 @@ def tune(
     def heavy() -> PlantModel:
         return model if inertia_high is None else replace(model, inertia_kg_m2=inertia_high)
 
-    ceilings: dict[float, float] = {}
+    def rules_at(zeta: float) -> float:
+        """The stated loop's analytic bound at ``zeta`` on the identified model (inf without a stated loop). WHY per damping (hand_6,
+        f1_j0): the gain margin allows a higher bandwidth at a lower damping - wn 306 at zeta 0.68 where 0.8 stops at 283 on the same
+        model - and the oracle's search sat there (zeta 0.70, kp 35 against the 26 delivered); one ceiling at the stated zeta capped every
+        damping."""
 
-    if servo.loop is not None:
-        stated_loop = replace(servo.loop, torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin,
-                              backlash_rad=backlash, velocity_noise_rad_s=0.0, structural_hz=structural_hz or 0.0,
-                              min_damping=objective.damping_band[0])  # fmt: skip
+        if stated_loop is None:
+            return math.inf
+        key = round(zeta, 4)
+        if key not in rules:
+            # held at the light end of the inertia (the gain margin's worse side): gains placed on the model at (wn, zeta) are, on a joint
+            # r = sqrt(J / J_light) times lighter in wn terms, at (r wn, r zeta)
+            ratio = math.sqrt(model.inertia_kg_m2 / light().inertia_kg_m2)
+            rules[key] = max_bandwidth(light(), stated_loop, zeta=zeta * ratio, margin=objective.gain_margin * (1.0 + GAIN_MARGIN_SPARE))[0] / ratio
+        return rules[key]
+
+    def ceiling_at(zeta: float) -> float:
+        """The deploy ceiling at ``zeta``: the measured one (the sweep's, the linear range's and the structural mode's: the same at every
+        damping) and the stated loop's analytic bounds at that damping."""
+
+        return min(wn_measured, rules_at(zeta))
+
+    # WHY the climb stops at the analytic ceiling (the owner's rule: a cap on capability names its source): with no relative gain range, the
+    # cited bounds and the rungs' own gates are what hold the sweep; a rung above them is one the deploy could not use
+    climb_cap = min(wn_linear, wn_structural, rules_at(objective.damping_ratio))
+    log(f"{name}: bandwidth sweep at zeta {objective.damping_ratio}" + (f" up to the analytic ceiling wn {climb_cap:.3g} rad/s" if math.isfinite(climb_cap) else ""))
+    wn_seed = gainlib.bandwidth_of(seed, model)[0] if seed else None
+    sweep_rows, wn_onset, sweep_stop, sweep_limits = sweep(plant, servo, model, objective, wn_start=wn_seed or wn_found, ringing_mrad=ringing_mrad,
+                                                           chatter_nm=chatter_nm, log=log, feedforward=ff, record=record, wn_cap=climb_cap)  # fmt: skip
+    kd_cap = sweep_limits["kd_cap"]
+    ceiling = gainlib.wn_ceiling(model, servo)  # the servo's gain range (inf without one)
+    # WHY from the last QUIET rung, not the first ringing one (the delayed-joint oracle): at ~100 Hz rows a
+    # 30-60 Hz instability is only seen once it has started, one rung past the true limit; halving kp from the rung before it
+    # keeps the deployed gain margin >= gain_margin against the real boundary
+    quiet = [row["wn"] for row in sweep_rows if not row["rings"] and (wn_onset is None or row["wn"] < wn_onset)]
+    wn_quiet = max(quiet) if quiet else (wn_onset or min(ceiling, climb_cap)) / SWEEP_STEP
+    # WHY no margin when only the torque chattered (a real geared joint at 2x kd): chatter is a noise limit (the kd buzz), not
+    # an approach to instability; the last quiet rung is itself the limit, and halving kp below it threw away the as-found gains
+    noise_only = bool(wn_onset) and chatter_is_noise(sweep_rows)
+    wn_max = min(wn_quiet / (1.0 if noise_only else math.sqrt(objective.gain_margin)), ceiling) if wn_onset else min(sweep_limits["wn_damping"] or ceiling, ceiling)
+    if wn_linear < wn_max:
+        wn_max = wn_linear
+        sweep_stop += f"; the linear range binds first (kp + kd wn <= {kp_linear:.4g})"
+    if wn_structural < wn_max:
+        wn_max = wn_structural
+        sweep_stop += f"; a third of the {structural_source} structural mode ({structural_hz:.3g} Hz) binds first"
+    if not math.isfinite(wn_max) and stated_loop is None:
+        # WHY the highest quiet rung (the owner's rule: no cap without a source): no ringing, no analytic bound the description states and
+        # no gain range - nothing above the last rung played is evidence, and that rung is a measurement. Never a made-up multiple
+        wn_max = wn_quiet
+        sweep_stop += f"; no analytic bound and no gain range: the highest quiet rung (wn {wn_quiet:.3g} rad/s) bounds the deploy"
+    wn_measured = wn_max  # the sweep's, the linear range's and the structural mode's ceiling: the same at every damping
+    if stated_loop is not None:
         wn_rules = ceiling_at(objective.damping_ratio)
         binding = max_bandwidth(light(), stated_loop, zeta=objective.damping_ratio, margin=objective.gain_margin * (1.0 + GAIN_MARGIN_SPARE))[1]
         if wn_rules < wn_max:
@@ -679,15 +700,17 @@ def tune(
             sweep_stop += f"; the {binding} bound on the identified loop binds first (at zeta {objective.damping_ratio:g}; each damping has its own)"
     log(f"  {sweep_stop}; deploy wn <= {wn_max:.3g} rad/s")
     record.record("sweep", name, "limit", f"{sweep_stop}; deploy wn <= {wn_max:.3g} rad/s",
-                  data={"wn_onset": wn_onset, "wn_quiet": wn_quiet, "wn_max": wn_max, "wn_ceiling": ceiling, "noise_only": noise_only, "why": sweep_stop,
-                        "kd_cap": kd_cap})  # fmt: skip
+                  data={"wn_onset": wn_onset, "wn_quiet": wn_quiet, "wn_max": wn_max, "wn_ceiling": ceiling if math.isfinite(ceiling) else None,
+                        "wn_climb_cap": climb_cap if math.isfinite(climb_cap) else None, "noise_only": noise_only, "why": sweep_stop, "kd_cap": kd_cap})  # fmt: skip
     if kd_cap is not None:
         note(f"Torque chatter grew like kd: kd held at {kd_cap:.4g} (the noise budget) while kp kept rising; damping falls there, never below {objective.damping_band[0]}.")
     if noise_only:
         note(f"The sweep stopped on torque chatter (the kd buzz), not ringing: gains capped at the last quiet rung, wn {wn_quiet:.3g} rad/s.")
-    if wn_onset is None:
-        note(f"No ringing up to the gain guard ({servo.envelope.gain_scale_range[1]:g}x the as-found gains): the stability limit lies beyond "
+    if wn_onset is None and math.isfinite(ceiling) and ceiling <= climb_cap:
+        note(f"No ringing up to the servo's gain range ({servo.envelope.gain_scale_range[1]:g}x the as-found gains): the stability limit lies beyond "
              "it, so a second session after writing these gains could go further.")
+    elif wn_onset is None:
+        note(f"No ringing up to wn {wn_quiet:.3g} rad/s, the last rung the sweep played: {sweep_stop}.")
 
     candidates: list[dict[str, Any]] = []
 
@@ -754,8 +777,8 @@ def tune(
         """WHY (the linear actuator's second description): its analytic start, from a description saying 1.75x the inertia, carried
         1.32x the kd its bandwidth needs - zeta 1.05 on the joint as identified, outside the band the caller set - and came back as the
         incumbent. A final outside the band is refused like one that rings; only as found is exempt (keeping it changes nothing).
-        WHY no exemption for a guard whose kd cannot reach the band (``pidtuna sim lever`` under the default 0.25-2x guard): it delivered
-        zeta 0.22 against a 0.65 floor - the tuner never delivers outside the band; it keeps the as-found gains and says the guard is why."""
+        WHY no exemption for a gain range whose kd cannot reach the band (``pidtuna sim lever`` under a 0.25-2x range): it delivered
+        zeta 0.22 against a 0.65 floor - the tuner never delivers outside the band; it keeps the as-found gains and says the range is why."""
 
         if (controller.gains.kp, controller.gains.kd) == (baseline.gains.kp, baseline.gains.kd):
             return []
@@ -780,11 +803,14 @@ def tune(
     if reachable < band_low - 1e-3:
         kd_needed = max(0.0, 2.0 * band_low * wn_found * model.inertia_kg_m2 - model.viscous_nm_s_rad)
         scale = kd_needed / baseline.gains.kd if baseline.gains.kd > 0 else math.inf
-        note(f"No gains inside the guard reach the objective's damping band {objective.damping_band[0]:g}-{objective.damping_band[1]:g} (less its {DAMPING_SPARE:.0%} spare): its kd ({servo.envelope.kd_range[1]:g}x the board's) gives at "
-             f"most zeta {reachable:.2f} (as found zeta {zeta_found:.2f}), so every candidate is refused and the tune kept the as-found gains. A kd guard of at least "
-             f"{scale:.2g}x would reach zeta {band_low:g} at the as-found bandwidth.")
-    elif clipped and reachable < objective.damping_ratio - 1e-3:
-        note(f"kd guard limits damping: at most zeta {reachable:.2f} within "
+        kd_range = servo.envelope.kd_range
+        held = (f"the servo's kd range ({kd_range[1]:g}x the board's kd)" if kd_cap is None and kd_range is not None
+                else f"kd {kd_cap:.4g}, the noise budget the sweep measured" if kd_cap is not None else "the candidates' kd")
+        note(f"No gains reach the objective's damping band {objective.damping_band[0]:g}-{objective.damping_band[1]:g} (less its {DAMPING_SPARE:.0%} spare): {held} gives at "
+             f"most zeta {reachable:.2f} (as found zeta {zeta_found:.2f}), so every candidate is refused and the tune kept the as-found gains."
+             + (f" A kd range of at least {scale:.2g}x would reach zeta {band_low:g} at the as-found bandwidth." if kd_cap is None and kd_range is not None else ""))
+    elif clipped and reachable < objective.damping_ratio - 1e-3 and servo.envelope.kd_range is not None:
+        note(f"The servo's kd range limits damping: at most zeta {reachable:.2f} within "
              f"{servo.envelope.kd_range[1]:g}x the board's kd (as found zeta {zeta_found:.2f}). Writing a higher kd and re-running would let it reach {objective.damping_ratio}.")
     if seed:
         log(f"{name}: the analytic seed")
@@ -947,13 +973,15 @@ def tune(
     log(f"  after:  stop p90 {after.stop_p90_mrad:.3g} mrad, tracking {after.tracking_rms_mrad:.3g} mrad")
 
     wn_tuned, zeta_tuned = gainlib.bandwidth_of(tuned.gains, model)
-    verdict = gainlib.friction_verdict(model, baseline.gains, servo, allocation_mrad=objective.stop_allocation_mrad)
+    wn_deploy = max([wn_max] + [ceiling_at(zeta) for zeta in zetas])  # the highest any damping in the band allows
+    verdict = gainlib.friction_verdict(model, baseline.gains, servo, allocation_mrad=objective.stop_allocation_mrad,
+                                       kp_ceiling=max(0.0, model.inertia_kg_m2 * wn_deploy**2 - model.stiffness_nm_rad))  # fmt: skip
     verdict.update(
         kept_as_found=kept,
         wn_as_found=wn_found,
         zeta_as_found=zeta_found,
         wn_onset=wn_onset,
-        wn_max=max([wn_max] + [ceiling_at(zeta) for zeta in zetas]),  # the arm check's ceiling: the highest any damping in the band allows
+        wn_max=wn_deploy,  # the arm check's ceiling: the highest any damping in the band allows
         kd_ceiling=kd_cap,
         linear_range_budget=kp_linear,
         structural_hz=structural_hz,

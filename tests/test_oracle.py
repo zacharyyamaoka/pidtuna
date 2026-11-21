@@ -48,12 +48,16 @@ def test_the_true_lever_model_carries_its_gravity_as_a_spring():
     assert gains.kp > 0 and info["binding"]
 
 
-def test_a_sim_fills_the_ideal_even_when_nothing_obeys_the_rules(lever_none):
-    """The demo lever's guard (kd at most 2x a token as-found kd) cannot reach the objective's damping band anywhere, so under contract
-    amendment 1 nothing is admissible: the oracle still fills ``ideal`` - the closed form, every grid point considered - but has no
-    search ideal to grade against (cost and regret NaN), rather than crowning gains the objective forbids."""
+def test_a_sim_fills_the_ideal_even_when_nothing_obeys_the_rules():
+    """The demo lever under a caller's 0.25-2x gain range (kd at most 2x a token as-found kd) cannot reach the objective's damping band
+    anywhere, so under contract amendment 1 nothing is admissible: the oracle still fills ``ideal`` - the closed form, every grid point
+    considered - but has no search ideal to grade against (cost and regret NaN), rather than crowning gains the objective forbids."""
 
-    servo, _, tuning = lever_none
+    from pidtuna import tune
+    from pidtuna.plants.demo_joints import STOP_ALLOCATION_MRAD
+
+    servo, truth = demo_joint("lever", gain_scale_range=(0.25, 2.0))
+    tuning = tune(servo, ServoSim(servo, truth), Objective(stop_allocation_mrad=STOP_ALLOCATION_MRAD["lever"]), feedforward=None)
     ideal = tuning.ideal[servo.name]
     assert ideal.closed_form is not None and ideal.candidates > 3
     assert ideal.info["admissible"] == 0 and ideal.info["outside_rules"] > 0

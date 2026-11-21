@@ -154,6 +154,9 @@ def test_refuses_what_the_envelope_or_gain_bounds_forbid():
     with pytest.raises(ValueError, match="^refused: .*reach"):
         sim.run(too_far, servo.as_found)
     tape = tapes.evaluation(servo)[0]
+    sim.run(tape, Controller(servo.gains.scaled(kp_scale=2.5, kd_scale=0.1)))  # no gain range by default: nothing relative is refused
+    ranged = replace(servo, envelope=replace(servo.envelope, gain_scale_range=(0.25, 2.0)))  # a caller's range (one with a source)
+    sim = ServoSim(ranged, truth)
     with pytest.raises(ValueError, match="^refused: kp"):
         sim.run(tape, Controller(servo.gains.scaled(kp_scale=2.5)))
     with pytest.raises(ValueError, match="^refused: kd"):

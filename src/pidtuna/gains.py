@@ -43,13 +43,15 @@ def clip(gains: Gains, servo: Servo) -> Gains:
 
 
 def wn_ceiling(model: PlantModel, servo: Servo) -> float:
-    """The highest wn whose kp = J wn^2 - k still sits inside the servo's gain guard (kd is clipped separately)."""
+    """The highest wn whose kp = J wn^2 - k still sits inside the servo's gain range (kd is clipped separately); inf without one."""
 
     (_, kp_high), _ = servo.gain_bounds()
     return math.sqrt(max(kp_high + model.stiffness_nm_rad, 0.0) / model.inertia_kg_m2)
 
 
 def wn_floor(model: PlantModel, servo: Servo) -> float:
+    """The lowest wn the servo's gain range allows (kp at its floor); without a range, kp 0: what a spring alone gives."""
+
     (kp_low, _), _ = servo.gain_bounds()
     return math.sqrt(max(kp_low + model.stiffness_nm_rad, 0.0) / model.inertia_kg_m2)
 
@@ -74,22 +76,23 @@ def pd_of(gains: Gains, servo: Servo) -> Gains:
 
 
 def guarded(model: PlantModel, servo: Servo, *, wn: float, zeta: float) -> tuple[Gains, float]:
-    """Closed-form gains with kp and kd held inside the guard, and the damping ratio they actually give.
+    """Closed-form gains with kp and kd held inside the servo's gain range (none by default), and the damping ratio they actually give.
 
     WHY clip rather than refuse: a heavy joint on a light kd (the ``lever`` demo identifies at zeta ~0.13) cannot reach
-    zeta 0.8 within 2x of its kd; the sweep should still find what the guard allows and say kd is the bottleneck.
+    zeta 0.8 within 2x of its kd; under a caller's range the sweep should still find what the range allows and say kd is the bottleneck.
     """
 
     gains = clip(board_spelling(closed_form(model, wn=wn, zeta=zeta), servo), servo)
     return gains, bandwidth_of(gains, model)[1]
 
 
-def friction_verdict(model: PlantModel, gains: Gains, servo: Servo, *, allocation_mrad: float | None) -> dict[str, Any]:
+def friction_verdict(model: PlantModel, gains: Gains, servo: Servo, *, allocation_mrad: float | None, kp_ceiling: float = math.inf) -> dict[str, Any]:
     """Can stiffness alone hold the stop allocation, or must the feed-forward model carry the friction?
 
-    A PD stops anywhere inside tau_c / kp (measured on real joints). If the kp needed to shrink that band to the
-    allocation is above what the gain guard allows, feedback alone cannot meet the gate - the caller's feed-forward must. Only a
-    hint for the report: the tuner never adds a feed-forward term.
+    A PD stops anywhere inside tau_c / kp (measured on real joints). If the kp needed to shrink that band to the allocation is above
+    the highest kp the tune may deploy - ``kp_ceiling`` (the deploy ceiling's: the analytic bounds and the sweep), and the servo's gain
+    range where it sets one - feedback alone cannot meet the gate; the caller's feed-forward must. Only a hint for the report: the tuner
+    never adds a feed-forward term.
     """
 
     band_mrad = 1e3 * model.coulomb_nm / gains.kp if gains.kp > 0 else math.inf
@@ -97,5 +100,5 @@ def friction_verdict(model: PlantModel, gains: Gains, servo: Servo, *, allocatio
     if allocation_mrad:
         kp_needed = model.coulomb_nm / (allocation_mrad / 1e3)
         (_, kp_high), _ = servo.gain_bounds()
-        out.update(kp_needed=kp_needed, kp_ratio=kp_needed / gains.kp, needs_compensation=kp_needed > kp_high)
+        out.update(kp_needed=kp_needed, kp_ratio=kp_needed / gains.kp, needs_compensation=kp_needed > min(kp_high, kp_ceiling))
     return out
