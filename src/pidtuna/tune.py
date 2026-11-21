@@ -961,14 +961,24 @@ def tune(
         final_check(controller, result, traces)
     pick_why = refused_why.get(id(tuned), []) if not kept else []
     lower = max((item for item in passing if item[1].label.startswith("runner-up")), key=lambda item: gainlib.bandwidth_of(item[1].gains, model)[0], default=None)
-    if pick_why and all(reason.startswith("saturates") for reason in pick_why) and lower is not None:
+    wn_pick = gainlib.bandwidth_of(tuned.gains, model)[0] if not kept else math.nan
+    if lower is not None:
+        wn_lower, toward = gainlib.bandwidth_of(lower[1].gains, model)[0], "the runner-up"
+    else:
+        # WHY the next softer level the refine played when no runner-up passed (the lever under its second description, held-out seed 4):
+        # with gravity's spring the grid's softer levels sit lower in kp (kp = J wn^2 - k), the 0.8 x ceiling level stopped 37.5 mrad
+        # against as found's 35.5, and a pick refused only for saturation 2.1 % (cost 1.17) came back as found (cost 2.00). A refused level
+        # is only the bracket's lower end: every probe passes the refine's gates on the evaluation tapes before it plays held-out
+        softer = [row["wn"] for row in candidates if row["pass"] != "as found" and math.isfinite(row["wn"]) and row["wn"] < wn_pick * (1.0 - 1e-6)]
+        wn_lower, toward = (max(softer), "the next softer level the refine played") if softer else (math.nan, "")
+    if pick_why and all(reason.startswith("saturates") for reason in pick_why) and math.isfinite(wn_lower):
         # WHY bisect at verify (the lever under its first description): the pick at the linear-range ceiling, wn 15.7, saturated 2.7 % of
         # its held-out rows against the 2 % gate, and the runner-up a whole RUNNER_UP_STEP level down (wn 11.4) was what came back. The
         # gate stays; wn is bisected between the passing runner-up and the refused pick, at the pick's damping. Each probe goes through the
         # search's gates on the evaluation tapes first, and only an admissible one plays the held-out tapes, as its final check.
         # BIAS (said so in the note): held-out decides which way each step goes, so the delivered probe passed the saturation gate by
         # selection - its held-out saturation is the best of a few tries near the gate, not an independent estimate
-        low, high = gainlib.bandwidth_of(lower[1].gains, model)[0], gainlib.bandwidth_of(tuned.gains, model)[0]
+        low, high = wn_lower, wn_pick
         zeta_pick = gainlib.bandwidth_of(tuned.gains, model)[1]
         best_probe = None
         for _ in range(SATURATION_BISECT_STEPS):
@@ -988,8 +998,8 @@ def tune(
         if best_probe is not None:
             # only the highest passing probe stays in the running; the lower ones were steps on the way
             passing[:] = [item for item in passing if not item[1].label.startswith("saturation bisection") or item is best_probe]
-            note(f"The pick saturated on held-out tapes; bisected wn down from {gainlib.bandwidth_of(tuned.gains, model)[0]:.3g} toward the runner-up "
-                 f"({gainlib.bandwidth_of(lower[1].gains, model)[0]:.3g}) and kept {best_probe[1].label}, the highest that passed. Held-out steered "
+            note(f"The pick saturated on held-out tapes; bisected wn down from {wn_pick:.3g} toward {toward} "
+                 f"({wn_lower:.3g}) and kept {best_probe[1].label}, the highest that passed. Held-out steered "
                  "the bisection, so that probe's held-out saturation passed by selection, not as an independent check.")
     if refused:
         note("Refused on held-out tapes: " + " | ".join(refused) + ".")

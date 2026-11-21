@@ -643,6 +643,31 @@ def test_a_pick_refused_on_held_out_for_saturation_alone_is_bisected_down_toward
     assert wn_of(delivered) > 1.1 * wn_of(runner_up.gains)
 
 
+def test_a_pick_refused_for_saturation_alone_with_no_passing_runner_up_is_still_bisected_down():
+    """The lever under description seed 1, held-out seed 4 (pidtuna 0400d98): the pick at the linear-range ceiling (wn 16.8, cost 1.17)
+    saturated 2.1 % of its held-out rows against the 2 % gate, and verify kept as found (cost 2.00) - no runner-up had passed the refine to
+    bisect toward: with gravity's spring the grid's softer levels sit lower in kp (kp = J wn^2 - k) and the 0.8 x ceiling level stopped at
+    37.5 mrad against as found's 35.5. The bisection's lower end is then the next softer level the refine played, passed or refused there:
+    every probe goes through the refine's gates on the evaluation tapes before it plays held-out, so a refused end is only a bracket."""
+
+    from pidtuna.plants.morphologies import case
+
+    lever = case("lever", description_seed=1)
+    tuning = tune(lever.servo, lever.plant, lever.objective, feedforward=lever.feedforward, seed=lever.seed, oracle=False, held_out_seed=4)
+    finals = tuning.log.find(stage="verify", kind="final")
+    pick = next(event for event in finals if event.label == "tuned")
+    assert pick.gates["rejected"] and all(reason.startswith("saturates") for reason in pick.gates["rejected"]), pick.gates
+    assert not any(event.label.startswith("runner-up") and not event.gates["rejected"] for event in finals)  # the premise: none passed
+    model = tuning.models["lever"]
+    wn_of = lambda gains: gainlib.bandwidth_of(gains, model)[0]  # noqa: E731
+    delivered = tuning.gains["lever"]
+    assert (delivered.kp, delivered.kd) != (lever.servo.gains.kp, lever.servo.gains.kd), tuning.notes
+    passed = [event for event in finals if event.label.startswith("saturation bisection") and not event.gates["rejected"] and event.gates["beats_as_found"]]
+    assert passed and delivered == max(passed, key=lambda event: wn_of(event.gains)).gains, tuning.notes
+    assert wn_of(delivered) < wn_of(pick.gains)
+    assert tuning.after["lever"].saturation <= lever.objective.max_saturation
+
+
 def test_the_ringing_gate_does_not_read_one_encoder_counts_flicker_as_ringing():
     """hand_9 under its first description, f1_j2 (regret 0.47): the pick (wn 312) was refused on held-out tapes for "ringing" of 0.11 mrad
     against a 0.05 mrad threshold - the hold flipping between two adjacent counts of a 14-bit encoder (0.38 mrad a count; such a flicker's
