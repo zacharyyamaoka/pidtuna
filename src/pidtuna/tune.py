@@ -35,7 +35,7 @@ from typing import Any
 from . import gains as gainlib
 from . import tapes
 from .analytic import TAPE_REACH, LoopModel, limits, linear_range_budget, linear_range_wn, max_bandwidth
-from .identify import calibrate_delay, gravity_from_passes, identify, inertia_interval
+from .identify import calibrate_delay, gravity_from_passes, identify, inertia_interval, kinetic_friction
 from .identify import structural_mode as identify_mode
 from .log import Observer, TuningLog
 from .plant import run_many
@@ -567,6 +567,20 @@ def tune(
             log(f"  gravity from paired passes: sin {passes.gravity_sin_nm:.3g} cos {passes.gravity_cos_nm:.3g} N.m (the fit read {model.gravity_sin_nm:.3g} / {model.gravity_cos_nm:.3g})")
             model = passes
             model_event("gravity read from paired passes")
+    if model.source.startswith("identified"):
+        # WHY the kinetic friction from the rising side of what the rows carry (the lever against its truth): the regressor's Coulomb is a
+        # line's intercept, and through a Stribeck hump it read 0.647 N.m for a kinetic 0.6 - the linear-range budget below, a small
+        # difference (cap - gravity - Coulomb), lost 12 of its 90 N.m/rad to it (identify.kinetic_friction). WHY after the passes, which
+        # subtract the regression's own viscous line: they pair up and down rows whose speeds differ up to 5x, on and off the hump, and
+        # with the kinetic line subtracted instead they read the lever's gravity over the reach +1.2 % / +2.1 % (seeds 0 / 1) where the
+        # regression's line read +0.9 % / +0.65 % - each 1 % of it costs 5 N.m/rad of the budget
+        kinetic = kinetic_friction(ident_traces, model, sample_phase=sample_phase, torque_delay_s=delay, spring_origin=spring.get("spring_origin"),
+                                   min_speed_rad_s=slow)  # fmt: skip
+        if kinetic is not model:
+            log(f"  kinetic friction above a Stribeck hump: tau_c {kinetic.coulomb_nm:.4g} b {kinetic.viscous_nm_s_rad:.3g} (the fit read "
+                f"{model.coulomb_nm:.4g} / {model.viscous_nm_s_rad:.3g})")
+            model = kinetic
+            model_event("kinetic friction read above a Stribeck hump")
     structural_hz, structural_source = None, None
     if servo.structural_hz:
         # WHY measure the mode (round 3, the conveyor): the sim's motor-side friction hid the belt's 17.4 Hz mode from every hold the sweep

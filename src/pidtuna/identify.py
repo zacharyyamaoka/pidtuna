@@ -164,6 +164,59 @@ def inertia_interval(pooled: float, per_tape: Sequence[float]) -> tuple[float, f
     return min(pooled, median), max(pooled, median)
 
 
+FRICTION_BINS = 8  # equal-count speed bins of the friction the rows carry
+FRICTION_BIN_ROWS = 12  # rows each bin needs (fewer rows: the regression's friction stands)
+FRICTION_MIN_LINE_BINS = 3  # bins the rising side needs, from the curve's lowest up, to draw the kinetic line through
+STRIBECK_MIN_EXCESS = 0.02  # the slowest bin must sit this share of the kinetic Coulomb above that line (and 3 of its own standard errors)
+
+
+def kinetic_friction(
+    traces: Iterable[Trace], model: PlantModel, *, band_rad_s: float = 0.01, sample_phase: float = 0.5, torque_delay_s: float = 0.0,
+    spring_origin: float | None = None, min_speed_rad_s: float = MIN_SPEED_RAD_S,
+) -> PlantModel:
+    """``model`` with its Coulomb and viscous terms read from the rising side of the friction its rows carry, where that friction first
+    falls with speed (a Stribeck hump: breakaway fading into the kinetic level); ``model`` itself where the friction only rises.
+
+    The friction each row carries is its torque less the model's inertia, gravity and spring terms, signed by the motion; over
+    FRICTION_BINS equal-count speed bins its medians trace the friction-by-speed curve. If the lowest median is not the slowest bin's, the
+    kinetic Coulomb and viscous are the line through the medians from that lowest bin up, and stand only if the slowest bin sits clearly
+    above that line (STRIBECK_MIN_EXCESS of the Coulomb, and three of its median's standard errors): a hump, not the bins' noise.
+
+    WHY (the lever, against its truth - kinetic 0.6 N.m, breakaway 0.8 fading over 0.25 rad/s, viscous 0.06): the regressor's
+    tau_c tanh(qd / band) + b qd is a line, and over the rows' speeds (0.2-1.9 rad/s) the friction they carry falls from 0.653 N.m to
+    0.634 at 0.55 rad/s and rises from there - each bin within about 0.01 of the truth's own curve. The line through it read Coulomb 0.647
+    (+7.8 %) and viscous 0.006 (-90 %), and the linear-range budget, a small difference (cap - gravity - Coulomb), read 73.8 N.m/rad where
+    the truth's is 90.2. Not the slow-row cut's doing (raising it to 0.3 rad/s read 0.627), nor the tanh band's (0.003-0.03: identical):
+    the same tune on that truth without its breakaway excess read 0.609. Medians, not rows: eight fast rows of one run sat 0.3 N.m low
+    and tipped a row-wise line to 0.636."""
+
+    matrix, torque = rows_of(traces, band_rad_s=band_rad_s, sample_phase=sample_phase, torque_delay_s=torque_delay_s, linear=model.linear,
+                             spring_origin=spring_origin, min_speed_rad_s=min_speed_rad_s)  # fmt: skip
+    if len(torque) < FRICTION_BINS * FRICTION_BIN_ROWS:
+        return model
+    qd = matrix[:, 1]
+    speed = np.abs(qd)
+    known = model.inertia_kg_m2 * matrix[:, 0] + model.gravity_sin_nm * matrix[:, 3] + model.gravity_cos_nm * matrix[:, 4]
+    if spring_origin is not None:
+        known = known + model.stiffness_nm_rad * matrix[:, len(TERMS)]
+    carried = (torque - known) * np.sign(qd)
+    edges = np.quantile(speed, np.linspace(0.0, 1.0, FRICTION_BINS + 1))
+    bins = [(speed >= low) & (speed <= high) for low, high in zip(edges[:-1], edges[1:])]
+    level = np.array([np.median(carried[inside]) for inside in bins])
+    at = np.array([np.median(speed[inside]) for inside in bins])
+    lowest = int(np.argmin(level))
+    if lowest == 0 or FRICTION_BINS - lowest < FRICTION_MIN_LINE_BINS:
+        return model
+    viscous, coulomb = (float(value) for value in np.polyfit(at[lowest:], level[lowest:], 1))
+    excess = float(level[0] - (coulomb + viscous * at[0]))
+    noise = 1.2533 * float(np.std(carried[bins[0]])) / math.sqrt(int(bins[0].sum()))  # a median's standard error
+    if coulomb <= 0.0 or viscous < 0.0 or excess <= max(STRIBECK_MIN_EXCESS * coulomb, 3.0 * noise):
+        return model
+    ci95 = {name: interval for name, interval in model.ci95.items() if name not in ("coulomb_nm", "viscous_nm_s_rad")}
+    return replace(model, coulomb_nm=coulomb, viscous_nm_s_rad=viscous, ci95=ci95,
+                   source=f"{model.source}; kinetic friction above a Stribeck hump (lowest at {at[lowest]:.3g}, slowest bin +{excess:.3g})")
+
+
 PASS_BINS = 10  # position bins over the passes' span
 PASS_MIN_ROWS = 3  # rows each way a bin needs to be paired
 PASS_MIN_BINS = 4  # paired bins the gravity fit needs
