@@ -10,7 +10,7 @@ tuner never calls anything here before it has picked: ``tune`` and ``tune_arm`` 
 calls ``search_ideal`` / ``closed_form_ideal`` directly.
 
 WHY a grid in (wn, zeta) on the TRUE J and b: on the truth that map is exact, so the grid spends its runs where gains differ in
-behaviour; coarse over a band around the closed-form bandwidth (clipped to the servo's guard), then fine around the coarse best. The
+behaviour; coarse over a band around the closed-form bandwidth (clipped to the analytic ceiling on the true loop), then fine around the coarse best. The
 tuned, as-found and closed-form gains are candidates too, so the search's best is never worse than what the tuner delivered.
 """
 
@@ -26,14 +26,14 @@ import numpy as np
 
 from . import gains as gainlib
 from . import tapes as tape_math
-from .analytic import TAPE_REACH, LoopModel, analytic_controller, gain_margin, limits, linear_range_budget, loop_of_truth
+from .analytic import TAPE_REACH, LoopModel, analytic_controller, gain_margin, limits, linear_range_budget, loop_of_truth, max_bandwidth
 from .log import TuningLog
 from .score import hold_noise_mrad
 from .tune import RINGING_FLOOR_MRAD, cheapest, cost, evaluate, rejections
 from .types import AS_DESCRIBED, Controller, Feedforward, Gains, IdealResult, Objective, Plant, PlantModel, Score, Servo, Tape, Trace, Tuning, held_feedforward
 
 COARSE_STEP = 1.4  # wn ratio between coarse levels
-COARSE_BAND = (1.0 / 6.0, 3.0)  # the coarse band around the closed-form wn (clipped to the guard)
+COARSE_BAND = (1.0 / 6.0, 3.0)  # the coarse band around the closed-form wn (clipped to the analytic ceiling on the true loop)
 COARSE_ZETAS = (0.5, 0.7, 0.9, 1.1)
 FINE_WN = (0.92, 1.0, 1.08)
 FINE_ZETA = (-0.07, 0.0, 0.07)
@@ -138,7 +138,7 @@ def rules_on_truth(plant: Plant, servo: Servo, gains: Gains, objective: Objectiv
 
 
 def closed_form_ideal(plant: Plant, servo: Servo, objective: Objective | None = None) -> tuple[Gains, dict[str, Any]] | None:
-    """``analytic_controller`` on the TRUE model and loop (None when the plant hides its truth). Not clipped to the guard: it is what a
+    """``analytic_controller`` on the TRUE model and loop (None when the plant hides its truth). Not clipped to a gain range: it is what a
     perfect description gives, whether or not this session may reach it."""
 
     model, loop = true_model(plant), true_loop(plant, servo)
@@ -146,6 +146,18 @@ def closed_form_ideal(plant: Plant, servo: Servo, objective: Objective | None = 
         return None
     gains, info = analytic_controller(model, loop, objective)
     return gainlib.board_spelling(gains, servo), info
+
+
+def rules_ceiling(model: PlantModel, loop: LoopModel | None, objective: Objective) -> float:
+    """The highest wn any damping in the objective's band allows under every analytic bound on ``loop`` (inf without a loop): the
+    closed form's own rule (``analytic.max_bandwidth``, kd held to the noise budget, damping never below the band's floor) at the band's
+    floor, its ratio and its top."""
+
+    if loop is None:
+        return math.inf
+    band_low, band_high = objective.damping_band
+    floored = replace(loop, min_damping=max(loop.min_damping, band_low))
+    return max(max_bandwidth(model, floored, zeta=zeta, margin=objective.gain_margin)[0] for zeta in (band_low, objective.damping_ratio, band_high))
 
 
 def _grid(model: PlantModel, servo: Servo, wn_levels: Sequence[float], zetas: Sequence[float]) -> list[Gains]:
@@ -182,7 +194,7 @@ def search_ideal(
     ``chatter_nm``: the gates' thresholds (default: as ``tune`` derives them from the as-found run). ``model``: the J and b that map
     the grid (default: the plant's truth).
 
-    Admissible (contract amendment 1: the best PD the caller's rules allow, on the truth) = inside the servo's guard, every
+    Admissible (contract amendment 1: the best PD the caller's rules allow, on the truth) = inside the servo's gain range where it sets one, every
     ``tune.rejections`` gate passes, damping inside ``objective.damping_band``, and every analytic bound holds on the TRUE loop
     (``analytic.limits``: gain margin >= ``objective.gain_margin``, the band's damping floor, one encoder count, the structural mode, the
     linear range). A grid point outside the rules is not played (``info["outside_rules"]`` counts them); the tuned and closed-form
@@ -209,7 +221,12 @@ def search_ideal(
         ringing_mrad = objective.ringing_mrad if objective.ringing_mrad is not None else min(
             max(3.0 * hold_noise_mrad(reference_traces), 1.5 * reference.ringing_mrad, RINGING_FLOOR_MRAD), objective.ringing_cap_mrad)
 
-    floor, ceiling = gainlib.wn_floor(model, servo), gainlib.wn_ceiling(model, servo)
+    loop = true_loop(plant, servo)
+    band_low, band_high = objective.damping_band
+    # WHY the grid's top is the analytic ceiling on the TRUE loop, not a gain range (the owner's rule: no capability cap without a source):
+    # above the highest bandwidth any damping in the band allows there, every candidate breaks a rule and is never played; a servo's own
+    # gain range, where it sets one, still bounds the grid
+    floor, ceiling = gainlib.wn_floor(model, servo), min(gainlib.wn_ceiling(model, servo), rules_ceiling(model, loop, objective))
     center = gainlib.bandwidth_of(closed_form, model)[0] if closed_form is not None else gainlib.bandwidth_of(servo.gains, model)[0]
     center = min(max(center, floor), ceiling)
     low, high = max(floor, center * COARSE_BAND[0]), min(ceiling, center * COARSE_BAND[1])
@@ -218,8 +235,6 @@ def search_ideal(
 
     rows: list[dict[str, Any]] = []
     seen: set[Gains] = set()
-    loop = true_loop(plant, servo)
-    band_low, band_high = objective.damping_band
     outside_rules = 0
 
     def broken_rules(gains: Gains) -> list[str]:
@@ -272,7 +287,7 @@ def search_ideal(
     best = cheapest(rows)
     ungraded = None
     if best is None:
-        # nothing the rules allow (a guard whose kd cannot reach the objective's damping band, say): no ideal to grade against - say so in
+        # nothing the rules allow (a gain range whose kd cannot reach the objective's damping band, say): no ideal to grade against - say so in
         # words, with the commonest refusals, rather than let a NaN regret stand for it
         best = {**rows[0], "cost": math.nan}
         counts: dict[str, list] = {}  # a refusal's kind (its numbers blanked) -> [an example, how many]

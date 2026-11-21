@@ -1,7 +1,7 @@
 """Tiers: the same tuning, run three times against ever more real plants, each result seeding the next and real data flowing back.
 
     SIM       the twin built from the robot description and the identified joint models; every joint, any gain, no risk
-    BENCH     one joint on the real robot, its partners held; the guard is centred on the SIM pick, not on the board's old gains
+    BENCH     one joint on the real robot, its partners held; the search starts from the SIM pick, not from the board's old gains
     DEPLOYED  the assembled robot in its working poses (``finetune``: logs, drift, a twin trust region over kp and kd, canary)
 
 Every tier writes the SAME gains document per joint (``config.joint_document``, schema ``pidtuna/gains-1``: PD terms, board keys,
@@ -35,9 +35,6 @@ from .types import Gains, PlantModel, Servo, Trace
 SCHEMA = "pidtuna/tier-2"
 MODEL_SCHEMA = "pidtuna/model-update-1"
 TIERS = ("sim", "bench", "deployed")
-# WHY 0.5-2x around the previous tier's pick: the pick passed its own gates with a gain margin; the next tier re-searches its
-# neighbourhood on a plant the previous tier could only model, and an octave either way is what one tier's model error moves it.
-NEXT_TIER_WIDEN = (0.5, 2.0)
 # WHY a prior worth this many rows: a fresh identification on a short bench session (a few hundred moving rows) should move the
 # model most of the way, a second session should not undo the first - rows on both sides make that a weighted mean.
 DEFAULT_PRIOR_ROWS = 500
@@ -169,32 +166,34 @@ def next_tier(tier: str) -> str | None:
     return TIERS[index + 1] if index + 1 < len(TIERS) else None
 
 
-def seed_servo(servo: Servo, previous: TierRecord, *, widen: tuple[float, float] = NEXT_TIER_WIDEN, ceiling: float | None = None,
-               kd_ceiling: float | None = None) -> tuple[Servo, Gains]:
+def seed_servo(servo: Servo, previous: TierRecord, *, ceiling: float | None = None, kd_ceiling: float | None = None) -> tuple[Servo, Gains]:
     """The next tier's servo and its seed gains from the previous tier's pick for this joint (``tune(..., seed=...)``).
 
-    The servo keeps its as-found gains (the next tier's before/after stays against what the joint runs now); its kp and kd guards
-    are widened, each on its own, so the search covers ``widen`` around the previous pick AND the as-found gains. ``ceiling`` caps
-    the kp guard's top (a multiple of the as-found gains) for a plant whose owner sets a hard limit, ``kd_ceiling`` kd's (default:
-    ``ceiling``); the seed is clipped into the guard.
+    The servo keeps its as-found gains (the next tier's before/after stays against what the joint runs now) and its own gain range: none
+    by default, so the next tier's search is held by the analytic bounds and the live gates, and the seed is the previous pick as it is.
+    ``ceiling`` caps kp (a multiple of the as-found gains) for a plant whose owner states a hard limit, ``kd_ceiling`` kd (default:
+    ``ceiling``); a range the servo already carries stays, cut at the ceiling. The seed is clipped into whatever range results.
+
+    WHY no widening around the pick (the owner's rule: a capability cap names its source): the old default widened a 0.5-2x band around
+    the previous pick, an octave either way that cited no measurement.
     """
 
     if servo.name not in previous.joints:
         raise KeyError(f"{servo.name!r} has no gains in the {previous.tier} record {previous.digest}")
     pick = previous.gains(servo.name)
-    ratios = [pick.kp / servo.gains.kp if servo.gains.kp > 0 else 1.0, pick.kd / servo.gains.kd if servo.gains.kd > 0 else 1.0]
-    old_kp, old_kd = servo.envelope.gain_scale_range, servo.envelope.kd_range
 
-    def around(ratio: float, old: tuple[float, float], top: float | None) -> tuple[float, float]:
-        low, high = min(1.0, widen[0] * ratio, old[0]), max(1.0, widen[1] * ratio, old[1])
-        return low, (min(high, top) if top is not None else high)
+    def cut(old: tuple[float, float] | None, top: float | None) -> tuple[float, float] | None:
+        if top is None:
+            return old
+        low, high = old if old is not None else (0.0, math.inf)
+        return low, min(high, top)
 
-    kp_range = around(ratios[0], old_kp, ceiling)
-    kd_range = around(ratios[1], old_kd, kd_ceiling if kd_ceiling is not None else ceiling)
+    kp_range = cut(servo.envelope.gain_scale_range, ceiling)
+    kd_range = cut(servo.envelope.kd_range, kd_ceiling if kd_ceiling is not None else ceiling)
     seeded = replace(servo, envelope=replace(servo.envelope, gain_scale_range=kp_range, kd_scale_range=kd_range))
 
-    def clip(value: float, as_found: float, bounds: tuple[float, float]) -> float:
-        return value if as_found <= 0 else min(max(value, bounds[0] * as_found), bounds[1] * as_found)
+    def clip(value: float, as_found: float, bounds: tuple[float, float] | None) -> float:
+        return value if as_found <= 0 or bounds is None else min(max(value, bounds[0] * as_found), bounds[1] * as_found)
 
     seed = replace(pick, kp=clip(pick.kp, servo.gains.kp, kp_range), kd=clip(pick.kd, servo.gains.kd, kd_range))
     return seeded, seed

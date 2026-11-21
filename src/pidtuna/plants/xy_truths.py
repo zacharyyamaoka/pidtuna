@@ -35,7 +35,7 @@ def _truths() -> dict[str, JointTruth]:
     return {name: JointTruth(armature_kg_m2=BELT_REFLECTED_KG, coulomb_nm=COULOMB_N[name], viscous_nm_s_rad=VISCOUS_N_S_M[name], **loop) for name in AXES}
 
 
-def _servos(gains: dict[str, Gains], gain_scale_range: tuple[float, float]) -> tuple[Servo, ...]:
+def _servos(gains: dict[str, Gains], gain_scale_range: tuple[float, float] | None) -> tuple[Servo, ...]:
     return tuple(
         Servo(
             name=name,
@@ -51,7 +51,7 @@ def _servos(gains: dict[str, Gains], gain_scale_range: tuple[float, float]) -> t
     )
 
 
-def xy_cartesian(*, payload_kg: float = 0.4, gain_scale_range: tuple[float, float] = (0.05, 20.0)) -> tuple[Arm, dict[str, JointTruth], Path]:
+def xy_cartesian(*, payload_kg: float = 0.4, gain_scale_range: tuple[float, float] | None = None) -> tuple[Arm, dict[str, JointTruth], Path]:
     """(arm, hidden truths, fixture path). ``payload_kg`` is not in the Arm; ``xy_sim`` hands it to ``ArmSim``."""
 
     truths = _truths()
@@ -64,6 +64,6 @@ def xy_cartesian(*, payload_kg: float = 0.4, gain_scale_range: tuple[float, floa
     return Arm(name="xy_cartesian", joints=_servos(gains, gain_scale_range), model_path=str(FIXTURE)), truths, FIXTURE
 
 
-def xy_sim(*, payload_kg: float = 0.4, gain_scale_range: tuple[float, float] = (0.05, 20.0), **sim_options) -> ArmSim:
+def xy_sim(*, payload_kg: float = 0.4, gain_scale_range: tuple[float, float] | None = None, **sim_options) -> ArmSim:
     arm, truths, path = xy_cartesian(payload_kg=payload_kg, gain_scale_range=gain_scale_range)
     return ArmSim(arm, truths, mjcf_path=path, payload_kg=payload_kg, **sim_options)

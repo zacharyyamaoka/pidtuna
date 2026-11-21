@@ -96,7 +96,7 @@ def _three_figures(value: float) -> float:
     return float(f"{value:.3g}")
 
 
-def hand(motors: int, *, gain_scale_range: tuple[float, float] = (0.05, 20.0)) -> tuple[Arm, dict[str, JointTruth], Path]:
+def hand(motors: int, *, gain_scale_range: tuple[float, float] | None = None) -> tuple[Arm, dict[str, JointTruth], Path]:
     """(arm, hidden truths, fixture path) of the 2-, 3-, 6- or 9-motor preset; the fixture is written once, deterministically."""
 
     if motors not in PRESETS:
@@ -159,7 +159,7 @@ def hand(motors: int, *, gain_scale_range: tuple[float, float] = (0.05, 20.0)) -
     return Arm(name=f"hand_{motors}", joints=tuple(servos), model_path=str(path)), truths, path
 
 
-def hand_sim(motors: int, *, gain_scale_range: tuple[float, float] = (0.05, 20.0), **sim_options) -> ArmSim:
+def hand_sim(motors: int, *, gain_scale_range: tuple[float, float] | None = None, **sim_options) -> ArmSim:
     """A hand preset wired into an ``ArmSim`` (``sim_options``: seed, workers, loop_hz, model_feedforward ...)."""
 
     arm, truths, path = hand(motors, gain_scale_range=gain_scale_range)

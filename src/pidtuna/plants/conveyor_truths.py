@@ -22,7 +22,7 @@ COUNTS_PER_M = 2**14 * GEAR / (2 * math.pi * DRUM_RADIUS_M)
 FORCE_LIMIT_N = 1.3 * GEAR / DRUM_RADIUS_M  # a 1.3 N.m motor through 10:1 on a 50 mm drum
 
 
-def conveyor(load_kg: float = 15.0, *, gain_scale_range: tuple[float, float] = (0.05, 20.0)) -> tuple[Servo, Truth, PlantModel]:
+def conveyor(load_kg: float = 15.0, *, gain_scale_range: tuple[float, float] | None = None) -> tuple[Servo, Truth, PlantModel]:
     """(servo, hidden truth, the description's nominal model) for a conveyor carrying ``load_kg`` of parcels."""
 
     total = NOMINAL_KG + load_kg

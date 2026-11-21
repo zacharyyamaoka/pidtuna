@@ -1,5 +1,5 @@
-"""The oracle cases: every morphology builds from a seeded WRONG description, the guard keeps the closed-form ideal reachable, and the
-description - not the hidden truth - is what the analytic start and the feed-forward come from."""
+"""The oracle cases: every morphology builds from a seeded WRONG description, no relative gain range hides the closed-form ideal, and
+the description - not the hidden truth - is what the analytic start and the feed-forward come from."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ def test_every_morphology_is_described_wrongly_and_its_ideal_is_reachable(name):
             assert morphology.inertia_ratio[servo.name] == pytest.approx(errors(name, servo.name, description_seed)["inertia"], rel=1e-6)
             assert INERTIA_ERROR[0] - 1e-9 <= max(morphology.inertia_ratio[servo.name], 1 / morphology.inertia_ratio[servo.name]) <= INERTIA_ERROR[1] + 1e-9
             ideal, _ = closed_form_ideal(plant, servo, morphology.objective)
+            assert servo.envelope.gain_scale_range is None and servo.envelope.kd_range is None, (name, servo.name)  # no uncited range
             assert gainlib.within(ideal, servo), (name, servo.name)  # the ideal is reachable
             assert gainlib.within(servo.gains, servo)  # and the factory gains still play
             seed = morphology.seed if morphology.arm_plant is None else morphology.seed[servo.name]

@@ -144,8 +144,14 @@ def limits(model: PlantModel, loop: LoopModel, gains: Gains, *, margin: float, m
     }
 
 
-def max_bandwidth(model: PlantModel, loop: LoopModel, *, zeta: float, margin: float = 2.0, wn_low: float = 0.5, wn_high: float = 5000.0) -> tuple[float, str]:
-    """Largest wn whose gains pass every limit, and the limit that binds (bisection on log wn)."""
+def max_bandwidth(model: PlantModel, loop: LoopModel, *, zeta: float, margin: float = 2.0, wn_low: float = 0.5, wn_high: float | None = None) -> tuple[float, str]:
+    """Largest wn whose gains pass every limit, and the limit that binds (bisection on log wn).
+
+    ``wn_high``: the search's top, by default the loop's Nyquist rate (pi x ``loop.loop_hz`` rad/s) - no sampled loop places a bandwidth
+    above it. WHY derived (the owner's rule: no capability cap without a source): the top was a fixed 5000 rad/s, which capped the closed
+    form wherever no bound bit below it."""
+
+    wn_high = math.pi * loop.loop_hz if wn_high is None else wn_high
 
     def failing(wn: float) -> list[str]:
         return [name for name, ok in limits(model, loop, candidate(model, loop, wn, zeta), margin=margin).items() if not ok]
@@ -156,7 +162,7 @@ def max_bandwidth(model: PlantModel, loop: LoopModel, *, zeta: float, margin: fl
     if failing(wn_low):
         return wn_low, f"even wn {wn_low} fails: {', '.join(failing(wn_low))}"
     if not failing(wn_high):
-        return wn_high, "none below wn 5000"
+        return wn_high, f"none below wn {wn_high:.4g} (the loop's Nyquist rate)" if wn_high == math.pi * loop.loop_hz else f"none below wn {wn_high:.4g}"
     low, high = math.log(wn_low), math.log(wn_high)
     for _ in range(40):
         middle = 0.5 * (low + high)

@@ -33,7 +33,7 @@ def _truths() -> dict[str, JointTruth]:
     return {name: JointTruth(armature_kg_m2=ARMATURE_KG_M2[name], coulomb_nm=COULOMB_NM[name], viscous_nm_s_rad=VISCOUS_NM_S_RAD[name], **loop) for name in JOINTS}
 
 
-def _servos(gains: dict[str, Gains], gain_scale_range: tuple[float, float]) -> tuple[Servo, ...]:
+def _servos(gains: dict[str, Gains], gain_scale_range: tuple[float, float] | None) -> tuple[Servo, ...]:
     return tuple(
         Servo(
             name=name,
@@ -48,7 +48,7 @@ def _servos(gains: dict[str, Gains], gain_scale_range: tuple[float, float]) -> t
     )
 
 
-def rr_arm(*, payload_kg: float = 0.5, gain_scale_range: tuple[float, float] = (0.05, 20.0)) -> tuple[Arm, dict[str, JointTruth], Path]:
+def rr_arm(*, payload_kg: float = 0.5, gain_scale_range: tuple[float, float] | None = None) -> tuple[Arm, dict[str, JointTruth], Path]:
     """(arm, hidden truths, fixture path). ``payload_kg`` is not in the Arm (the nominal model does not know it); ``rr_arm_sim`` hands it
     to ``ArmSim``."""
 
@@ -62,6 +62,6 @@ def rr_arm(*, payload_kg: float = 0.5, gain_scale_range: tuple[float, float] = (
     return Arm(name="rr_arm", joints=_servos(gains, gain_scale_range), model_path=str(FIXTURE)), truths, FIXTURE
 
 
-def rr_arm_sim(*, payload_kg: float = 0.5, gain_scale_range: tuple[float, float] = (0.05, 20.0), **sim_options) -> ArmSim:
+def rr_arm_sim(*, payload_kg: float = 0.5, gain_scale_range: tuple[float, float] | None = None, **sim_options) -> ArmSim:
     arm, truths, path = rr_arm(payload_kg=payload_kg, gain_scale_range=gain_scale_range)
     return ArmSim(arm, truths, mjcf_path=path, payload_kg=payload_kg, **sim_options)

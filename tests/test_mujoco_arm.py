@@ -119,19 +119,21 @@ def test_single_joint_step_tracks_and_the_rest_hold(ur5e):
 
 def test_refusals_raise_value_error(ur5e):
     arm, truths, path = ur5e
-    sim = ArmSim(arm, truths, mjcf_path=path)
     servo = arm.joint("wrist_1_joint")
+    too_stiff = Controller(replace(servo.gains, kp=servo.gains.kp * 3.0))
+    ok = Tape("ok", "waypoints", legs=((0.1, 0.5, 0.5),))
+    assert ArmSim(arm, truths, mjcf_path=path).joint("wrist_1_joint", holds={}).run(ok, too_stiff).complete  # no gain range by default
+    arm, truths, path = ur5e_arm(gain_scale_range=(0.25, 2.0))  # a caller's range (one with a source) is enforced
+    sim = ArmSim(arm, truths, mjcf_path=path)
     plant = sim.joint("wrist_1_joint", holds={})
     too_far = Tape("far", "waypoints", legs=((0.6, 1.0, 0.5),))  # travel is 0.5 rad
     with pytest.raises(ValueError, match="^refused: "):
         plant.run(too_far, servo.as_found)
-    too_stiff = Controller(replace(servo.gains, kp=servo.gains.kp * 3.0))
-    ok = Tape("ok", "waypoints", legs=((0.1, 0.5, 0.5),))
     with pytest.raises(ValueError, match="^refused: .*kp"):
         plant.run(ok, too_stiff)
     with pytest.raises(ValueError, match="^refused: .*kd"):
         plant.run(ok, Controller(replace(servo.gains, kd=servo.gains.kd * 0.1)))
-    with pytest.raises(ValueError, match="^refused: "):  # a hold outside the guard is refused as well
+    with pytest.raises(ValueError, match="^refused: "):  # a hold outside the range is refused as well
         sim.run_arm(_hold_tapes(0.5, ("wrist_1_joint",)), {"elbow_joint": Controller(Gains(1e5, 1e3))})
     assert plant.run(ok, servo.as_found).complete
 
@@ -184,7 +186,7 @@ def test_run_arm_returns_a_trace_per_moving_joint_with_the_longest_duration(ur5e
 
 def test_runner_guards_abort_and_truncate(ur5e):
     arm, truths, path = ur5e
-    # a held joint with a weak hold collapses under the payload: kp at the lower guard bound and no feed-forward
+    # a held joint with a weak hold collapses under the payload: a quarter of its as-found gains and no feed-forward
     sim = ArmSim(arm, truths, mjcf_path=path, payload_kg=8.0, model_feedforward=False)
     servo = arm.joint("shoulder_lift_joint")
     weak = Controller(servo.gains.scaled(0.25, 0.25))

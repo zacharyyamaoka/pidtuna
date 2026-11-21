@@ -40,7 +40,7 @@ def _home_inertia_diagonal() -> list[float]:
     return [float(mass[index, index]) for index in range(model.nv)]
 
 
-def ur5e_arm(*, payload_kg: float = 2.0, gain_scale_range: tuple[float, float] = (0.25, 2.0)) -> tuple[Arm, dict[str, JointTruth], Path]:
+def ur5e_arm(*, payload_kg: float = 2.0, gain_scale_range: tuple[float, float] | None = None) -> tuple[Arm, dict[str, JointTruth], Path]:
     """(arm, hidden truths, fixture path).
 
     ``payload_kg`` is deliberately not in the Arm: the tuner sees the Arm, and the nominal model does not know the payload.
@@ -75,7 +75,7 @@ def ur5e_arm(*, payload_kg: float = 2.0, gain_scale_range: tuple[float, float] =
     return Arm(name="ur5e", joints=tuple(servos), model_path=str(FIXTURE)), truths, FIXTURE
 
 
-def ur5e_sim(*, payload_kg: float = 2.0, gain_scale_range: tuple[float, float] = (0.25, 2.0), **sim_options) -> ArmSim:
+def ur5e_sim(*, payload_kg: float = 2.0, gain_scale_range: tuple[float, float] | None = None, **sim_options) -> ArmSim:
     """The UR5e arm with its hidden truths and payload wired into an ``ArmSim`` (``sim_options``: seed, workers, loop_hz ...)."""
 
     arm, truths, path = ur5e_arm(payload_kg=payload_kg, gain_scale_range=gain_scale_range)

@@ -43,12 +43,10 @@ MORPHOLOGIES = (
 INERTIA_ERROR = (1.25, 2.0)  # the described inertia is off by a factor drawn in this band, up or down (x0.5-0.8 or x1.25-2)
 FRICTION_ERROR = (0.0, 2.0)  # the described friction (Coulomb and viscous alike) is the truth's times a factor in this band
 NOISE = 0.1  # gravity and spring terms: x(1 + NOISE * N(0, 1)), clipped to +-3 sigma
-# WHY the guard spans GUARD_SPAN below the softer and above the stiffer of the factory gains and the description's analytic start: a
-# from-scratch tune has no safe as-found gains to stay near, so the guard is what the robot's own two sources vouch for - the soft gains it
-# ships with and the start its description computes - widened by the inertia error the description admits to (x2 either way, which moves
-# the right kp x2 at one bandwidth), squared as margin. Kp and kd each get their own range (``Envelope.kd_scale_range``). ``case`` refuses
-# a guard that would hide the closed-form ideal: the ideal must be reachable for the oracle to grade against it.
-GUARD_SPAN = 4.0
+# WHY no gain range on the cases (the owner's rule: a capability cap names its source): a case's servo keeps the default Envelope's none,
+# so a tune is held only by the analytic bounds and the live gates, as on a robot. The ranges the cases once carried (4x below the softer
+# and above the stiffer of the factory gains and the analytic start, "squared as margin") cited nothing. ``case`` still refuses a range
+# that would hide the closed-form ideal, should a servo carry one: the ideal must be reachable for the oracle to grade against it.
 NO_STATED_NOISE = 0.0  # the descriptions state no sensor noise: the analytic start bounds none (LoopModel: 0 = unknown)
 
 
@@ -94,22 +92,12 @@ def errors(name: str, joint: str, description_seed: int) -> dict[str, float]:
     return {"inertia": inertia, "friction": friction, "gravity": gravity, "spring": spring}
 
 
-def _guarded(servo: Servo, seed: Gains) -> Servo:
-    """The servo with a guard from GUARD_SPAN below the softer of its as-found gains and ``seed`` to GUARD_SPAN above the stiffer."""
-
-    kp_low, kp_high = min(servo.gains.kp, seed.kp) / GUARD_SPAN, max(servo.gains.kp, seed.kp) * GUARD_SPAN
-    kd_low, kd_high = min(servo.gains.kd, seed.kd) / GUARD_SPAN, max(servo.gains.kd, seed.kd) * GUARD_SPAN
-    envelope = replace(servo.envelope, gain_scale_range=(kp_low / servo.gains.kp, kp_high / servo.gains.kp),
-                       kd_scale_range=(kd_low / servo.gains.kd, kd_high / servo.gains.kd))  # fmt: skip
-    return replace(servo, envelope=envelope)
-
-
 def _check_guard(name: str, servo: Servo, ideal: Gains, joint: str | None = None) -> None:
     from .. import gains as gainlib
 
     if not gainlib.within(ideal, servo):
         (kp_low, kp_high), (kd_low, kd_high) = servo.gain_bounds()
-        raise ValueError(f"{name}/{joint or servo.name}: the guard kp [{kp_low:.4g}, {kp_high:.4g}] kd [{kd_low:.4g}, {kd_high:.4g}] does not contain "
+        raise ValueError(f"{name}/{joint or servo.name}: the gain range kp [{kp_low:.4g}, {kp_high:.4g}] kd [{kd_low:.4g}, {kd_high:.4g}] does not contain "
                          f"the closed-form ideal kp {ideal.kp:.4g} kd {ideal.kd:.4g}; the ideal must be reachable")
 
 
@@ -178,7 +166,7 @@ def _single(name: str, description_seed: int, objective: Objective) -> Case:
     factory, truth, structural, title, unit = _single_truth(name)
     model, factors = described_single(name, truth, factory, description_seed)
     seed, _ = analytic_controller(model, configured_loop(truth, factory, model, structural_hz=structural), objective)
-    servo = replace(_guarded(factory, seed), priors=model, structural_hz=structural or None, loop=configured_loop(truth, factory, model))
+    servo = replace(factory, priors=model, structural_hz=structural or None, loop=configured_loop(truth, factory, model))
     plant = ServoSim(servo, truth)
     ideal = closed_form_ideal(plant, servo, objective)
     _check_guard(name, servo, ideal[0])
@@ -287,7 +275,7 @@ def arm_case(name: str, description_seed: int, objective: Objective) -> Case:
     arm, truths = _wrong_inertia(name, factory_arm, truths, path, payload_kg, payload_site, description_seed)
     sim = _sim(arm, truths, path, payload_kg, payload_site)
     model_feedforward = sim.model_feedforward_active
-    described, seeds, feedforwards, guarded = {}, {}, {}, []
+    described, seeds, feedforwards, described_servos = {}, {}, {}, []
     for servo in arm.joints:
         factors = errors(name, servo.name, description_seed)
         truth = truths[servo.name]
@@ -308,8 +296,8 @@ def arm_case(name: str, description_seed: int, objective: Objective) -> Case:
         if model_feedforward:
             feedforward = replace(feedforward, inertia_kg_m2=0.0, gravity_sin_nm=0.0, gravity_cos_nm=0.0)  # the box adds friction only
         described[servo.name], seeds[servo.name], feedforwards[servo.name] = model, seed, feedforward
-        guarded.append(replace(_guarded(servo, seed), priors=model, feedforward=Feedforward(linear=servo.linear), loop=joint_loop(sim, servo)))
-    arm = replace(arm, joints=tuple(guarded))
+        described_servos.append(replace(servo, priors=model, feedforward=Feedforward(linear=servo.linear), loop=joint_loop(sim, servo)))
+    arm = replace(arm, joints=tuple(described_servos))
     sim = _sim(arm, truths, path, payload_kg, payload_site)
     ratios = {}
     for servo in arm.joints:

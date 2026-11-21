@@ -60,7 +60,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     sim = commands.add_parser("sim", help="tune a simulated demo joint")
     sim.add_argument("servo", choices=NAMES)
-    sim.add_argument("--guard", default=None, help="gain guard 'low,high' x the as-found gains (default 0.25,2; the conveyor's 0.05,20)")
+    sim.add_argument("--guard", default=None, help="a gain range 'low,high' x the as-found gains, for a cited limit (default: none - the analytic "
+                     "bounds and the live gates hold the tune)")
     sim.add_argument("--no-oracle", action="store_true", help="skip the oracle's brute-force search (tuning.ideal)")
     sim.add_argument("--out", type=Path, required=True)
     arm = commands.add_parser("arm-sim", help="tune every joint of a simulated UR5e, then prove the arm moving together")

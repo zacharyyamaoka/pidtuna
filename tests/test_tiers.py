@@ -42,25 +42,29 @@ def test_record_round_trips_and_detects_an_edit():
         tiers.TierRecord.from_json(document)
 
 
-def test_seed_servo_centres_the_guard_on_the_previous_pick_and_keeps_the_as_found_gains():
+def test_seed_servo_seeds_the_previous_pick_and_keeps_the_as_found_gains():
+    """No relative range by default: the next tier's servo carries none (the analytic bounds and the live gates hold its search) and the
+    seed is the previous pick as it is, however far from the as-found gains. An owner's ``ceiling`` cuts kp (and kd, unless
+    ``kd_ceiling`` says otherwise) and the seed is clipped into it; a range the servo already carries stays, cut at the ceiling."""
+
     servo, _ = demo_joint("lever")
     as_found = servo.gains
-    pick_kp, pick_kd = as_found.kp * 20.0, as_found.kd * 0.1  # far outside the default 0.25-2x guard, both ways
+    pick_kp, pick_kd = as_found.kp * 20.0, as_found.kd * 0.1  # far from the as-found gains, both ways
     sim = tiers.record("sim", {servo.name: _proposal(kp=pick_kp, kd=pick_kd)}, model_version="m1", data_source="simulated")
     seeded, seed = tiers.seed_servo(servo, sim)
-    kp_low, kp_high = seeded.envelope.gain_scale_range
-    kd_low, kd_high = seeded.envelope.kd_range
     assert seeded.gains == as_found  # before/after stays against what the joint runs now
-    assert kp_high >= 2.0 * 20.0 - 1e-9 and kd_low <= 0.5 * 0.1 + 1e-12  # the pick's octave each way, kp and kd on their own
-    assert kp_low <= 1.0 <= kp_high and kd_low <= 1.0 <= kd_high  # and the as-found gains
-    assert kd_high < 20.0  # kd's guard does not inherit kp's 40x (a shared scale would)
+    assert seeded.envelope.gain_scale_range is None and seeded.envelope.kd_range is None  # no uncited range is added
     assert isinstance(seed, Gains) and math.isclose(seed.kp, pick_kp) and math.isclose(seed.kd, pick_kd)  # PD gains only: no feed-forward rides along
     capped, capped_seed = tiers.seed_servo(servo, sim, ceiling=5.0)
-    assert capped.envelope.gain_scale_range[1] == 5.0 and capped.envelope.kd_range[1] <= 5.0
+    assert capped.envelope.gain_scale_range == (0.0, 5.0) and capped.envelope.kd_range == (0.0, 5.0)
     assert capped_seed.kp == pytest.approx(5.0 * as_found.kp)  # the seed is clipped into the owner's ceiling
-    split, split_seed = tiers.seed_servo(servo, sim, ceiling=5.0, kd_ceiling=0.5)
-    assert split.envelope.gain_scale_range[1] == 5.0 and split.envelope.kd_range[1] == 0.5
-    assert split_seed.kd <= 0.5 * as_found.kd + 1e-12
+    split, split_seed = tiers.seed_servo(servo, sim, ceiling=5.0, kd_ceiling=0.05)
+    assert split.envelope.gain_scale_range[1] == 5.0 and split.envelope.kd_range[1] == 0.05
+    assert split_seed.kd <= 0.05 * as_found.kd + 1e-12
+    cited = replace(servo, envelope=replace(servo.envelope, gain_scale_range=(0.5, 40.0)))
+    kept, kept_seed = tiers.seed_servo(cited, sim, ceiling=30.0)
+    assert kept.envelope.gain_scale_range == (0.5, 30.0) and kept.envelope.kd_range == (0.5, 30.0)
+    assert kept_seed.kp == pytest.approx(20.0 * as_found.kp) and kept_seed.kd == pytest.approx(0.5 * as_found.kd)  # clipped into the range
 
 
 def test_blend_weights_by_rows_and_keeps_unseen_gravity():
@@ -132,7 +136,7 @@ def test_the_loop_a_sim_tier_on_a_wrong_model_then_bench_then_resim_predicts_the
 
     sim1, result1 = sim_record(wrong_truth, "m1")
     bench_servo, seed = tiers.seed_servo(servo, sim1)
-    real = ServoSim(bench_servo, truth, seed=11)  # the plant enforces the same widened guard the tuner searches
+    real = ServoSim(bench_servo, truth, seed=11)  # the plant enforces the same gain bounds the tuner searches (none by default)
     bench_result = tune(bench_servo, real, goal, seed=seed, oracle=False)
     bench = tiers.record("bench", {servo.name: joint_document(bench_result, bench_servo)}, model_version="m1", data_source="bench (hidden truth)", parent=sim1)
     traces = [real.run(tape, servo.as_found) for tape in tapes.identification(servo)]
@@ -178,4 +182,6 @@ def test_kd_scale_range_bounds_kd_on_its_own():
     split = replace(servo, envelope=replace(servo.envelope, gain_scale_range=(0.5, 2.0), kd_scale_range=(0.5, 50.0)))
     (kp_low, kp_high), (kd_low, kd_high) = split.gain_bounds()
     assert kp_high == pytest.approx(2.0 * servo.gains.kp) and kd_high == pytest.approx(50.0 * servo.gains.kd)
-    assert Envelope().kd_range == Envelope().gain_scale_range  # unset: today's shared guard
+    assert Envelope().kd_range is None and Envelope().gain_scale_range is None  # unset: no relative range at all
+    shared = replace(servo, envelope=replace(servo.envelope, gain_scale_range=(0.5, 2.0)))
+    assert shared.envelope.kd_range == (0.5, 2.0)  # kd follows a kp range when it sets none of its own

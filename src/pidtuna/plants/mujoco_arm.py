@@ -43,7 +43,7 @@ import mujoco
 import numpy as np
 
 from .. import tapes as tape_math
-from ..types import TAU, Arm, Controller, PlantModel, Servo, Tape, Trace
+from ..types import TAU, Arm, Controller, Gains, PlantModel, Servo, Tape, Trace
 from .servo_sim import GAIN_SLACK, OVERSPEED_FACTOR, OVERSPEED_MARGIN_RAD_S, TRAVEL_MARGIN_RAD, _POOLS, _pool, controller_tick, pool_workers
 
 PREROLL_S = 0.5  # holding home under the controllers before t = 0 (gravity, friction and the payload reach equilibrium)
@@ -413,9 +413,7 @@ class ArmSim:
 
             servo = self.arm.joint(name)
             plant = self.joint(name, holds={})
-            # the stiffest gains the guard allows: factory gains sag a closed chain's joint past its travel under its own weight
-            (_, kp_high), (_, kd_high) = servo.gain_bounds()
-            controller = Controller(Gains(0.99 * kp_high, 0.99 * kd_high), servo.feedforward, label="held gravity")
+            controller = Controller(self.held_gravity_gains(name), servo.feedforward, label="held gravity")
             edge, worst = 0.99 * servo.envelope.travel_rad, 0.0
             for offset in np.linspace(-reach, reach, points):
                 held = []
@@ -430,6 +428,26 @@ class ArmSim:
                 worst = max(worst, abs(0.5 * (held[0] + held[1])))
             cache[key] = worst
         return cache[key]
+
+    def held_gravity_gains(self, name: str) -> Gains:
+        """The gains ``true_held_gravity`` holds joint ``name`` with: the closed form at the highest bandwidth the TRUE loop allows (gain
+        margin 2 with its delay, current loop and filter; the velocity-noise budget; one encoder count against the cap), inside a gain
+        range the servo sets. Oracles and tests only.
+
+        WHY stiff: factory gains sag a closed chain's joint past its travel under its own weight. WHY from the true loop and not a gain
+        range (the owner's rule: no capability cap without a source): the hold once took 0.99x the top of a range the cases carried, and a
+        servo now carries none. The linear range is left out: its budget needs the very gravity this hold measures."""
+
+        from ..analytic import LoopModel, analytic_controller
+
+        servo, truth, configured = self.arm.joint(name), self.truths[name], self.loop(name)
+        quantum = ((1.0 if servo.linear else TAU) / truth.encoder_counts_per_rev) if truth.encoder_counts_per_rev > 0 else 0.0
+        loop = LoopModel(delay_s=configured["delay_s"], torque_bandwidth_hz=configured["torque_bandwidth_hz"], velocity_filter_hz=configured["velocity_filter_hz"],
+                         loop_hz=configured["loop_hz"], velocity_noise_rad_s=truth.velocity_noise_rad_s, position_quantum_rad=quantum,
+                         torque_cap_nm=min(servo.envelope.max_torque_nm, servo.torque_limit_nm))  # fmt: skip
+        gains, _ = analytic_controller(self.true_joint_model(name), loop)
+        (_, kp_high), (_, kd_high) = servo.gain_bounds()
+        return Gains(min(gains.kp, kp_high), min(gains.kd, kd_high))
 
     def loop(self, name: str) -> dict[str, float]:
         """The joint's configured loop (what an analytic stability margin needs), from its hidden truth."""

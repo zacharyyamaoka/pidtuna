@@ -73,7 +73,6 @@ from pidtuna.score import score
 from pidtuna.tune import evaluate, tune
 from pidtuna.types import Controller, Feedforward, Gains, Objective, PlantModel, Tape
 
-VIRTUAL_GUARD = (0.001, 1000.0)  # sim only: factory gains are deliberately soft; a finger joint's analytic point sits ~700x above them
 GOAL = Objective()
 EVALUATION_SEED, ARM_EVALUATION_SEED = 2, 202  # held-out motion no tuner stage has seen
 # WHY no sensor noise in the analytic start: read from the hidden truth it would peek; measured over a standstill second it counts the
@@ -118,7 +117,7 @@ def single_axis_setup(name: str):
     if name == "lever":
         from pidtuna.plants.demo_joints import demo_joint
 
-        servo, truth = demo_joint("lever", gain_scale_range=VIRTUAL_GUARD)
+        servo, truth = demo_joint("lever")
         # what CAD + datasheet give (literals - the description never reads the hidden Truth): the lever and hub without the cable and
         # bracket, the gearbox datasheet's friction, CAD gravity
         nominal = PlantModel(inertia_kg_m2=0.104, viscous_nm_s_rad=0.05, coulomb_nm=0.5, gravity_sin_nm=3.8, source="CAD + datasheet")
@@ -127,7 +126,7 @@ def single_axis_setup(name: str):
     elif name == "conveyor":
         from pidtuna.plants.conveyor_truths import BELT_KG, NOMINAL_KG, conveyor
 
-        servo, truth, nominal = conveyor(gain_scale_range=VIRTUAL_GUARD)
+        servo, truth, nominal = conveyor()
         belt_hz = math.sqrt(2.5e4 * (1.0 / (NOMINAL_KG - BELT_KG) + 1.0 / BELT_KG)) / (2 * math.pi)  # datasheet belt stiffness, empty belt
         loop = configured_loop(truth, servo, nominal, structural_hz=belt_hz)
         title, unit, description = "Conveyor belt", "mm", "a belt conveyor driven through 10:1 and a 50 mm drum, carrying 15 kg of parcels the description does not know about"
@@ -252,26 +251,26 @@ def arm_setup(name: str):
     if name == "ur5e":
         from pidtuna.plants.arm_truths import ur5e_arm
 
-        arm, truths, path = ur5e_arm(payload_kg=2.0, gain_scale_range=VIRTUAL_GUARD)
+        arm, truths, path = ur5e_arm(payload_kg=2.0)
         payload = 2.0
         title, unit, description = "6-axis robot arm", "mrad", "a UR5e-class 6-axis arm with a 2 kg payload its model does not know"
     elif name == "gantry":
         from pidtuna.plants.gantry_truths import gantry
 
-        arm, truths, path = gantry(payload_kg=1.0, gain_scale_range=VIRTUAL_GUARD)
+        arm, truths, path = gantry(payload_kg=1.0)
         payload = 1.0
         title, unit, description = "Cartesian gantry", "mm", "an XYZ gantry: belt-driven X and Y, ball-screw Z carrying a tool and a 1 kg payload"
     elif name == "five_bar":
         from pidtuna.plants.five_bar_truths import five_bar
 
-        arm, truths, path = five_bar(payload_kg=0.5, gain_scale_range=VIRTUAL_GUARD)
+        arm, truths, path = five_bar(payload_kg=0.5)
         payload, tool_site = 0.5, "site_ee"
         title, unit, description = "Five-bar arm", "mrad", "a closed-chain five-bar elbow (measured plant), J2 and C1 driven, J3 and C2 passive"
     elif name.startswith("hand_"):
         from pidtuna.plants.hand_truths import hand
 
         motors = int(name.split("_")[1])
-        arm, truths, path = hand(motors, gain_scale_range=VIRTUAL_GUARD)
+        arm, truths, path = hand(motors)
         title, unit, description = f"Robot hand, {motors} motors", "mrad", {2: "two opposed fingers (a claw)", 3: "three fingers x 1 joint",
                                                                              6: "three fingers x 2 joints", 9: "three fingers x 3 joints"}[motors]
     else:

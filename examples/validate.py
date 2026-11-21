@@ -111,7 +111,7 @@ def step_response(servo: Servo, truth: Truth, gains: Gains, *, seconds: float = 
 
     step = max(STEP_RAD, 300 * 2 * math.pi / truth.encoder_counts_per_output_rev)
     # the joint's own torque cap stays: the step's velocity kick saturates for a tick, as it would on hardware, instead of ringing the gearbox
-    fast = replace(servo, command_rate_hz=ROW_HZ, envelope=replace(servo.envelope, max_speed_rad_s=1e4, travel_rad=1.0, gain_scale_range=(1e-4, 1e4)))
+    fast = replace(servo, command_rate_hz=ROW_HZ, envelope=replace(servo.envelope, max_speed_rad_s=1e4, travel_rad=1.0))
     tape = Tape("step", "waypoints", legs=((step, 0.001, seconds),))
     trace = ServoSim(fast, truth).run(tape, Controller(gains))
     t, error = trace.t, trace.q - trace.q_target

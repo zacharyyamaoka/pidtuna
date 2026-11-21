@@ -68,8 +68,8 @@ def demo_joints(*, rigid: bool = False) -> dict[str, tuple[Servo, Truth]]:
 
 
 def demo_joint(name: str, *, gain_scale_range: tuple[float, float] | None = None) -> tuple[Servo, Truth]:
-    """One demo joint; ``gain_scale_range`` widens the gain bounds for from-scratch sim demos (the default guard is 0.25-2x; the
-    conveyor's own default is 0.05-20x)."""
+    """One demo joint; ``gain_scale_range`` sets a relative gain range on it (None, the default: none - the analytic bounds and the live
+    gates hold the tune)."""
 
     if name == "conveyor":
         servo, truth, _ = conveyor(**({} if gain_scale_range is None else {"gain_scale_range": tuple(gain_scale_range)}))

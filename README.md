@@ -70,7 +70,7 @@ it receives carries the feed-forward you passed. `examples/quickstart.py` is the
 
 ```bash
 pidtuna sim lever --out /tmp/pidtuna-lever           # a simulated demo joint: lever, conveyor
-pidtuna sim conveyor --out /tmp/pidtuna-conveyor --guard 0.25,4
+pidtuna sim conveyor --out /tmp/pidtuna-conveyor --guard 0.25,4   # a gain range, only for a limit with a source
 pidtuna arm-sim --out /tmp/pidtuna-ur5e --payload 2   # every joint of a simulated UR5e, then the arm moving together (needs [arm])
 ```
 
@@ -97,8 +97,11 @@ deployed:  fine_tune(servo, deployed, logs, twin) → drift, a twin trust region
   1 % of the cap, wn ≤ ⅓ of a known structural mode, and small errors linear. It measures and moves nothing; PD only.
 - **Two levels, one owner each:** the tuner owns each joint's kp and kd; every feed-forward - a box's friction compensation, the
   robot model's gravity, link inertia and coupling - is the model's job and comes in as an input held fixed.
-- **Safety:** every gain inside the servo's guard (0.25-2x the gains it runs now by default), the sweep stops at the first ringing
-  hold and deploys from the last quiet rung, and a pick that does not beat the as-found gains on held-out tapes is not taken.
+- **Safety without artificial caps:** no relative gain range by default - the climb and the deploy are held by the analytic bounds
+  (gain margin with the loop's delay, the velocity-noise budget, one encoder count against the cap, ⅓ of the structural mode, the linear
+  range) and the live gates (ringing, chatter, saturation, crossings). The sweep stops at the first ringing hold and deploys from the
+  last quiet rung, and a pick that does not beat the as-found gains on held-out tapes is not taken. `Envelope.gain_scale_range` /
+  `kd_scale_range` still take a range for a limit that has a source (a datasheet value, a measured limit) - name it beside the range.
 - **Arms** (`arm.py`): joints tuned tip to base, then every joint moving together; a joint that rings, saturates or tracks worse
   with the whole arm moving backs off, and the arm never ends with a joint worse than as found.
 
@@ -107,7 +110,7 @@ deployed:  fine_tune(servo, deployed, logs, twin) → drift, a twin trust region
 | `types.py` | the contracts: Servo, Gains, Feedforward (an input), Controller, PlantModel, Tape, Trace, Score, Objective, Tuning, IdealResult, Plant, Arm, ArmPlant |
 | `analytic.py` | stage 0: the loop's gain margin, the five bounds, `analytic_controller` (PD seed gains) |
 | `identify.py` | least squares on interval-mean torque, RLS for live use, drift |
-| `gains.py` | closed form kp = J wn² - k, kd = 2ζwnJ - b; the guard; the board's spelling of "no integrator"; the friction verdict |
+| `gains.py` | closed form kp = J wn² - k, kd = 2ζwnJ - b; an optional gain range; the board's spelling of "no integrator"; the friction verdict |
 | `tapes.py` | reference motions (min-jerk waypoints, chirps) inside a servo's envelope |
 | `score.py` | stop error, tracking RMS, ringing, crossings, chatter, saturation |
 | `tune.py` | identify → sweep → refine → verify, under the held feed-forward |
@@ -134,7 +137,7 @@ The same tuning runs three times against ever more real plants; every tier write
 from pidtuna import tiers
 from pidtuna.config import joint_document
 sim = tiers.record("sim", {"elbow": joint_document(tuning, servo)}, model_version="arm-v2+m1", data_source="simulated")
-bench_servo, seed = tiers.seed_servo(servo, sim)            # guard centred on the sim pick; seed: Gains for tune(..., seed=seed)
+bench_servo, seed = tiers.seed_servo(servo, sim)            # seed: the sim pick, as Gains for tune(..., seed=seed)
 update = tiers.reidentify("elbow", tuning.models["elbow"], bench_traces, provenance=bench.provenance, version="m2")
 tiers.prediction_gap(sim, bench, "elbow", which="before")    # observed / predicted: 1.0 is a perfect model
 tiers.Ledger("ledger.jsonl").add(sim)                         # append-only; lineage(), latest(), model()

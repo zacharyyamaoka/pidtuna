@@ -41,7 +41,7 @@ def _truths() -> dict[str, JointTruth]:
     }
 
 
-def _servos(gains: dict[str, Gains], gain_scale_range: tuple[float, float]) -> tuple[Servo, ...]:
+def _servos(gains: dict[str, Gains], gain_scale_range: tuple[float, float] | None) -> tuple[Servo, ...]:
     return tuple(
         Servo(
             name=name,
@@ -56,7 +56,7 @@ def _servos(gains: dict[str, Gains], gain_scale_range: tuple[float, float]) -> t
     )
 
 
-def gantry(*, payload_kg: float = 1.0, gain_scale_range: tuple[float, float] = (0.05, 20.0)) -> tuple[Arm, dict[str, JointTruth], Path]:
+def gantry(*, payload_kg: float = 1.0, gain_scale_range: tuple[float, float] | None = None) -> tuple[Arm, dict[str, JointTruth], Path]:
     """(arm, hidden truths, fixture path). ``payload_kg`` is not in the Arm (the nominal model does not know it); ``gantry_sim``
     hands it to ``ArmSim``."""
 
@@ -70,7 +70,7 @@ def gantry(*, payload_kg: float = 1.0, gain_scale_range: tuple[float, float] = (
     return Arm(name="gantry_xyz", joints=_servos(gains, gain_scale_range), model_path=str(FIXTURE)), truths, FIXTURE
 
 
-def gantry_sim(*, payload_kg: float = 1.0, gain_scale_range: tuple[float, float] = (0.05, 20.0), **sim_options) -> ArmSim:
+def gantry_sim(*, payload_kg: float = 1.0, gain_scale_range: tuple[float, float] | None = None, **sim_options) -> ArmSim:
     """The gantry with its hidden truths and payload wired into an ``ArmSim`` (``sim_options``: seed, workers, loop_hz ...)."""
 
     arm, truths, path = gantry(payload_kg=payload_kg, gain_scale_range=gain_scale_range)
