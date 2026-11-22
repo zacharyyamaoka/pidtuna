@@ -302,7 +302,9 @@ def build() -> str:
     ruler_commits = git("log", "--format=%h", "--", "tests/test_acceptance_oracle.py").split()
     ruler_diff = git("diff", "--stat", "c631ded", "HEAD", "--", "tests/test_acceptance_oracle.py").strip()
     ruler_ok = ruler_commits == ["83e64eb", "c631ded"]  # WHY: amendments 3 and 4 touched the contract, not the ruler; this must still hold at e7e3e03
-    assert head == "e7e3e03", head  # WHY: the only edit to the ruler is amendment 2, which this page names
+    # WHY: the page describes the tuner at e7e3e03 (gallery a12); later commits may only touch docs/, never the code or the tests it grades
+    code_moved = git("diff", "--name-only", "e7e3e03", "HEAD", "--", "src", "tests", "examples").strip()
+    assert not code_moved, f"code changed since e7e3e03 (gallery a12): {code_moved}"
 
     # a4's own logs: what the oracle said when it replayed a4's delivered gains on the true robot (arm and hand joints only)
     a4_arm, a4_broken = 0, 0
@@ -453,7 +455,7 @@ Since the a8 page (25 of 26) three rounds landed: <b>no default relative gain ra
 <div class="card"><b>Round 10 → amendment 3: no default relative gain range</b> <span class="muted mono">ef3e0ab · 29b4ee9 · 6c6c4a9 · 7a46660 · e629bb4 · e9ec001</span>
 <ul><li>The description's guard no longer defaults to 0.25-2x the as-found gains. Zach's rule, Nov 20: <b>no artificial guards</b>, so a cap cites a datasheet or a measured limit. The climb and the deploy are held by the analytic bounds and the live gates instead. A CAN 11-like pendulum (as-found ζ 0.24) now reaches <b>ζ 0.82</b>, where the old guard let it deliver nothing (<code>6882390</code>).</li>
 <li><b>a9 is 26 of 26, but its delivered gains are identical to a8's</b>: the 26th pass (five_bar seed 0 J2) is grid noise in the oracle's search, not a better tune. The tune did not move; the search did.</li>
-<li>The quickstart lever demo broke two of the tuner's own rules on the truth, and was fixed (<code>e629bb4</code>: the demo joints state their loop). The 0.95 kd aim is gone (<code>e9ec001</code>): the sweep lowers kd onto the chatter gate itself, not 5 % under it.</li>
+<li>The quickstart lever demo broke two of the tuner's own rules on the truth (17.8 % past the linear range, 4.4 % under the damping floor), and was fixed (<code>e629bb4</code>: the demo joints state their loop). The 0.95 kd aim is gone (<code>e9ec001</code>): the sweep lowers kd onto the chatter gate itself, not 5 % under it.</li>
 <li>Undo: <code>git revert 7a46660</code> (and the commits behind it).</li></ul></div>
 <div class="card"><b>Round 11 → amendment 4, and the gravity spring turned the lever and the five-bar red</b> <span class="muted mono">4f9ada0 (amendment) · 74adaaf · 0400d98</span>
 <ul><li><b>Amendment 4 (<code>4f9ada0</code>)</b>: the Envelope states its travel and speed (a bare <code>Envelope()</code> is refused), and the torque cap is the servo's datasheet limit. The old 1 N·m default silently capped any bigger servo at 1 N·m. The 26 cases' tune inputs are byte-identical to e9ec001's.</li>
