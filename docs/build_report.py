@@ -27,9 +27,9 @@ MAIN = Path(subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=
 REPORTS = MAIN / "reports"
 OUT = REPORTS / "pidtuna-v2-2026-11-19.html"
 MEDIA_DIR = "media/pidtuna-v2-2026-11-19"  # relative to the page
-FINAL_DIR = "oracle-gallery-a8"
+FINAL_DIR = "oracle-gallery-a12"
 FINAL = REPORTS / FINAL_DIR
-AMENDED = {"oracle-gallery-a7", "oracle-gallery-a8"}  # galleries counted with contract amendment 2 (83e64eb) applied
+AMENDED = {"oracle-gallery-a7", "oracle-gallery-a8", "oracle-gallery-a9", "oracle-gallery-a10", "oracle-gallery-a11", "oracle-gallery-a12"}  # galleries counted with contract amendment 2 (83e64eb) applied
 ROUNDS = [  # (label, gallery dir, pidtuna commit(s) it ran on, what the round changed)
     ("Round 1", "oracle-gallery-final", "531e216", "first oracle run"),
     ("Round 2", "oracle-gallery-a2", "a68baec", "amendment 1: true-loop noise, admissible search"),
@@ -40,6 +40,10 @@ ROUNDS = [  # (label, gallery dir, pidtuna commit(s) it ran on, what the round c
     ("Round 7", "oracle-gallery-a7", "83e64eb 66083d0 3be53b5", "amendment 2; each damping gets its own gain-margin ceiling; an inertia interval"),
     ("Round 8", "oracle-gallery-exp-1khz", "exp/finger-1khz", "1 kHz telemetry (finger cases only): fixed the viscous error, not J; not merged, logging stays at 100 Hz"),
     ("Round 9", "oracle-gallery-a8", "2872729 27e3725", "identify only rows faster than 7.5 % of top speed; ringing floor of half an encoder count"),
+    ("Round 10", "oracle-gallery-a9", "4f9ada0", "amendment 3: no default relative gain range; a CAN 11-like pendulum now reaches ζ 0.82; delivered gains identical to a8"),
+    ("Round 11", "oracle-gallery-a10", "74adaaf", "amendment 4; gravity's spring in the damping bounds: the lever and the five-bar turned red"),
+    ("Round 11b", "oracle-gallery-a11", "0400d98", "kinetic Coulomb read above the Stribeck hump: the lever is green again"),
+    ("Round 12", "oracle-gallery-a12", "e7e3e03", "the held-load probe: five_bar J2 +0.160 to +0.017 against the true closed form"),
 ]
 CONTEXT_FILE = REPORTS / "context.local.json"
 CONTEXT = {"preview_url": "the preview deploy", "stack": "the downstream robot stack", "old_tuner": "the old in-tree tuner",
@@ -160,7 +164,7 @@ def progression_svg(rounds: list[tuple]) -> str:
                          f'<title>{label}: {passed} of {total} {word}</title></rect>')
             parts.append(f'<text x="{x + bar / 2:.1f}" y="{y - 6:.1f}" text-anchor="middle" class="val" style="font-size:9px">{passed}</text>')
         cx = left + group * index + group / 2
-        parts.append(f'<text x="{cx:.1f}" y="{height - bottom + 20}" text-anchor="middle" class="lab">{esc(label)}</text>')
+        parts.append(f'<text x="{cx:.1f}" y="{height - bottom + 20}" text-anchor="middle" class="lab">{esc(label.replace('Round ', 'R'))}</text>')
         parts.append(f'<text x="{cx:.1f}" y="{height - bottom + 37}" text-anchor="middle" class="tick mono">{esc(commit)}</text>')
     parts.append(f'<line x1="{left}" x2="{width - right}" y1="{top + plot_h}" y2="{top + plot_h}" stroke="var(--muted)"/>')
     parts.append("</svg>")
@@ -297,7 +301,8 @@ def build() -> str:
     log_lines = git("log", "--format=%h%x09%ad%x09%s", "--date=short", "f93cf9c..HEAD").strip().splitlines()
     ruler_commits = git("log", "--format=%h", "--", "tests/test_acceptance_oracle.py").split()
     ruler_diff = git("diff", "--stat", "c631ded", "HEAD", "--", "tests/test_acceptance_oracle.py").strip()
-    ruler_ok = ruler_commits == ["83e64eb", "c631ded"]  # WHY: the only edit to the ruler is amendment 2, which this page names
+    ruler_ok = ruler_commits == ["83e64eb", "c631ded"]  # WHY: amendments 3 and 4 touched the contract, not the ruler; this must still hold at e7e3e03
+    assert head == "e7e3e03", head  # WHY: the only edit to the ruler is amendment 2, which this page names
 
     # a4's own logs: what the oracle said when it replayed a4's delivered gains on the true robot (arm and hand joints only)
     a4_arm, a4_broken = 0, 0
@@ -312,6 +317,10 @@ def build() -> str:
     stats["oracle-gallery-a4"] = (*stats["oracle-gallery-a4"][:4], 78 - a4_broken)
 
     # ------------------------------------------------ the full table
+    a8_worst = max(((abs(j["identified"]["inertia_error"]), (row["robot"], row["description_seed"], j["joint"]))
+                    for row in load("oracle-gallery-a8")["rows"] if not row["robot"].startswith("hand") for j in row["joints"]
+                    if (j.get("identified") or {}).get("inertia_error") is not None), key=lambda pair: pair[0])
+    stored_pass = sum(row["pass"] for row in final["rows"])  # the a12 results.json flags, amendment 2 not applied
     rows_html, texts = [], {}
     non_finger_worst = (None, -1.0)
     for row in final["rows"]:
@@ -353,10 +362,11 @@ def build() -> str:
     lever0, lever1 = find("lever", 0, "lever"), find("lever", 1, "lever")
     fb0, fb1 = find("five_bar", 0, "joint_j2"), find("five_bar", 1, "joint_j2")
     failing = [(r["robot"], r["description_seed"], j["joint"]) for r in final["rows"] for j in r["joints"] if not amended_pass(r, j)]
-    assert failing == [("five_bar", 0, "joint_j2")], failing
-    assert (cases_pass, cases) == (25, 26) and adm_total == 78, stats[FINAL_DIR]
+    assert failing == [] and (cases_pass, cases, joints_pass) == (26, 26, 78) and adm_total == 78, (failing, stats[FINAL_DIR])
+    assert stored_pass == 22, stored_pass
+    assert (round(fb0["regret"], 3), round(lever0["regret"], 3), round(lever1["regret"], 3)) == (0.040, 0.024, 0.046)
 
-    # ------------------------------------------------ embedded tuning-log charts (lifted from the a8 run's own pages)
+    # ------------------------------------------------ embedded tuning-log charts (lifted from the a12 run's own pages)
     lever0_html, lever1_html = texts["lever/seed0/report.html"], texts["lever/seed1/report.html"]
     spring_html, rr_html = texts["mass_spring/seed0/report.html"], texts["rr_arm/seed0/report.html"]
     charts = {
@@ -364,7 +374,7 @@ def build() -> str:
         "lever0_oracle": chart_after(lever0_html, "Oracle: the gains"), "lever1_refine": chart_after(lever1_html, "3 · Refine"),
         "lever1_verify": chart_after(lever1_html, "4 · Verify"), "lever1_oracle": chart_after(lever1_html, "Oracle: the gains"),
         "spring_verify": chart_after(spring_html, "4 · Verify"), "spring_oracle": chart_after(spring_html, "Oracle: the gains"),
-        "rr_arm": chart_after(rr_html, "5 · The whole arm moving"),
+        "rr_arm": chart_after(rr_html, "5 · The whole arm moving") if "5 · The whole arm moving" in rr_html else "",
     }
 
     media = REPORTS / MEDIA_DIR
@@ -379,7 +389,7 @@ def build() -> str:
         hero = (f'<figure class="shot"><video autoplay muted loop playsinline controls poster="{MEDIA_DIR}/simulator-poster.png">'
                 f'<source src="{MEDIA_DIR}/simulator.mp4" type="video/mp4"><img src="{MEDIA_DIR}/simulator.gif" alt="the simulator running a tune"></video>'
                 f'<figcaption class="muted">The website\'s in-browser simulator running the v2 tuner on a lever (Python in the page, no server): '
-                f'identify → sweep → refine → verify, then the before/after. Recorded headless from the live preview (an earlier build of the tuner than a8). '
+                f'identify → sweep → refine → verify, then the before/after. Recorded headless from the live preview (an earlier build of the tuner than a12). '
                 f'<a href="{MEDIA_DIR}/simulator.gif">GIF fallback</a>. Note: the simulator still labels angles in mrad and gains per rad (see below).</figcaption></figure>')
     else:
         hero = '<p class="muted">(hero video not captured)</p>'
@@ -397,18 +407,19 @@ def build() -> str:
 
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PID Tuna v2 review</title><style>{CSS}</style></head><body><main>
-<p class="muted mono">pidtuna @ {esc(head)} · oracle gallery a8 (pidtuna 27e3725) · rebuilt 2026-11-20 (supersedes the a4 page of 2026-11-19)</p>
-<h1>PID Tuna v2: {cases_pass} of {cases} oracle cases pass, and every delivered gain is admissible on the true robot</h1>
-<nav class="toc"><a href="#verdict">Verdict</a><a href="#rounds">Round by round</a><a href="#design">Design</a><a href="#lever">The lever</a><a href="#table">Full table</a><a href="#caveats">Caveats</a><a href="#site">Website</a><a href="#decide">What next</a></nav>
+<p class="muted mono">pidtuna @ {esc(head)} · oracle gallery a12 (pidtuna e7e3e03) · rebuilt 2026-11-21 (supersedes the a8 page of 2026-11-20)</p>
+<h1>PID Tuna v2: all {cases} oracle cases pass at e7e3e03, and every delivered gain is admissible on the true robot</h1>
+<nav class="toc"><a href="#verdict">Verdict</a><a href="#rounds">Round by round</a><a href="#bench">CAN 11 bench</a><a href="#design">Design</a><a href="#lever">The lever</a><a href="#table">Full table</a><a href="#caveats">Caveats</a><a href="#site">Website</a><a href="#decide">What next</a></nav>
 
 <section id="verdict">
-<div class="verdict"><b class="big">{cases_pass} of {cases} cases pass and {adm_total} of {joints_total} joints are admissible on the truth; one case fails: five_bar seed 0, joint_j2, regret 0.152 against a 0.15 limit.</b><br>
-The earlier a4 page said 26 of 26, and that was wrong in the way that matters: <b>{a4_broken} of {a4_arm} arm and hand joints broke the tuner's own rules when a4's gains were replayed on the true robot</b>. This page replaces it. On <code>main</code> @ <code>{esc(head)}</code>, never pushed. Nothing has run on hardware with v2.</div>
+<div class="verdict"><b class="big">Gallery a12 passes all {cases} rows; acceptance 27/27, truth {cases_pass}/{cases}, {adm_total} of {joints_total} joints admissible on the truth.</b> Main is <code>{esc(head)}</code>, local and <b>not pushed</b>. Nothing has run on hardware with v2.<br>
+Since the a8 page (25 of 26) three rounds landed: <b>no default relative gain range</b> (round 10, amendment 3), <b>the Envelope states travel and speed, and the torque cap is the datasheet limit</b> (round 11, amendment 4, plus gravity's spring in the damping bounds), and <b>a held-load probe</b> (round 12) that took five_bar J2 from +0.160 to +0.017 against the true closed form. The ruler (<code>tests/test_acceptance_oracle.py</code>) is unchanged since amendment 2. Pass counts below apply amendment 2; on the stored flags alone a12 is {stored_pass} of {cases}. The linear-range budget behind rounds 11 and 12 has its own page: <a href="pidtuna-budget-gap-2026-11-21.html">the linear-range budget, measured</a>.</div>
 <div class="cards">
-<div class="card"><div class="k">cases passing (13 robots × 2 wrong descriptions)</div><div class="v {"good" if cases_pass == cases else "warn"}">{cases_pass} / {cases}</div><div class="k">test suites: 173 tests; 60 arm and hand tests, 1 xfail</div></div>
+<div class="card"><div class="k">cases passing (13 robots × 2 wrong descriptions)</div><div class="v good">{cases_pass} / {cases}</div><div class="k">with amendment 2; {stored_pass} / {cases} on the stored flags</div></div>
+<div class="card"><div class="k">acceptance test</div><div class="v good">27 / 27</div><div class="k">tests/test_acceptance_oracle.py at e7e3e03</div></div>
 <div class="card"><div class="k">joints admissible on the true plant</div><div class="v good">{adm_total} / {joints_total}</div><div class="k">every rule's value ≤ 1.05 × its limit</div></div>
-<div class="card"><div class="k">worst regret (limit 0.15)</div><div class="v warn">{fb0["regret"]:.3f}</div><div class="k">five_bar, seed 0, joint_j2 (the one FAIL)</div></div>
-<div class="card"><div class="k">test file, <code>tests/test_acceptance_oracle.py</code></div><div class="v {"warn" if ruler_ok else "bad"}">{"edited once, by amendment 2" if ruler_ok else "EDITED MORE THAN ONCE"}</div><div class="k">83e64eb added the 15 % clause; added in c631ded</div></div>
+<div class="card"><div class="k">five_bar seed 0 J2, against the true closed form</div><div class="v good">+0.017</div><div class="k">was +0.160 in a9 (round 12's probe)</div></div>
+<div class="card"><div class="k">test file, <code>tests/test_acceptance_oracle.py</code></div><div class="v {"warn" if ruler_ok else "bad"}">{"edited once, by amendment 2" if ruler_ok else "EDITED MORE THAN ONCE"}</div><div class="k">83e64eb added the 15 % clause; added in c631ded; unchanged by amendments 3 and 4</div></div>
 </div>
 <ul>
 <li><b>What it tunes:</b> only <b>kp and kd</b>. It never fits, searches or outputs a feed-forward term, and never tunes ki (ki is always 0 in what it returns).</li>
@@ -418,12 +429,12 @@ The earlier a4 page said 26 of 26, and that was wrong in the way that matters: <
 </ul>
 <div class="fig">{progression_svg(chart_rounds)}
 <div class="legend"><span><i style="background:var(--accent)"></i>cases passing (of {cases})</span><span><i style="background:var(--accent-2)"></i>joints passing (of {joints_total})</span><span><i style="background:var(--warn)"></i>joints admissible on the truth (not recorded before a4's replay)</span></div>
-<p class="cap">Each group is one oracle gallery run. The first four rounds were graded on regret alone; a4's admissible bar is read back from its own logs ({a4_broken} of {a4_arm} arm joints broke the rules). Round 8, the 1 kHz experiment, is a finger-only side branch and is in the table but not the chart.</p></div>
+<p class="cap">Each group is one oracle gallery run. The first four rounds were graded on regret alone; a4's admissible bar is read back from its own logs ({a4_broken} of {a4_arm} arm joints broke the rules). Round 8, the 1 kHz experiment, is a finger-only side branch and is in the table but not the chart. Rounds 10 to 12 are the a9 to a12 galleries (round 11 has two: a10 red, a11 after the fix).</p></div>
 <div class="table"><table><thead><tr><th>round</th><th>pidtuna</th><th>cases</th><th>joints</th><th>admissible on truth</th><th>what changed going into it</th></tr></thead><tbody>{progression_rows}</tbody></table></div>
-<p class="muted">Rounds 7 and 9 are counted with amendment 2 applied; the stored pass flags in those galleries' <code>results.json</code> do not apply it (round 7 stores 21 of 26 and round 9 stores 23 of 26; the acceptance test, which does apply it, passes 25 of 26 in round 9). Round 8 ran 8 hand cases only.</p>
+<p class="muted">Rounds 7 and 9 onward are counted with amendment 2 applied (the a8 and later rows too); the stored pass flags in those galleries' <code>results.json</code> do not apply it (round 7 stores 21 of 26, round 9 stores 23, a10 stores 19, a11 stores 21, a12 stores 22). Round 8 ran 8 hand cases only. Round numbering: "Round 9" is gallery a8, "Round 10" is a9.</p>
 </section>
 
-<section id="rounds"><h2>Round by round, from the false 26 of 26 to the honest 25 of 26</h2>
+<section id="rounds"><h2>Round by round, from the false 26 of 26 to the honest 26 of 26</h2>
 <div class="two">
 <div class="card"><b>Round 4 → 26/26, and it was not true</b> <span class="muted mono">85495d4</span>
 <ul><li>All 26 cases passed the regret bar. But the oracle never replayed the tuner's own rules on the true robot, and when it was made to, <b>{a4_broken} of {a4_arm} arm and hand joints broke them</b> (gain margin, encoder count, damping band, linear range). The cheaper cost was bought with safety margin the caller asked to keep.</li></ul></div>
@@ -438,14 +449,27 @@ The earlier a4 page said 26 of 26, and that was wrong in the way that matters: <
 <div class="card"><b>Round 8 → 1 kHz telemetry: tried, not kept</b> <span class="muted mono">branch exp/finger-1khz</span>
 <ul><li>Logging at 1 kHz fixed the viscous-friction error but not J, so the logging stays at <b>100 Hz</b>. The branch is not merged; its finger-only gallery is the "Round 8" row above (4 of 8 cases, finger J median 10.8 %, so no better on J).</li></ul></div>
 <div class="card"><b>Round 9 → finger J fixed, the ringing floor honest</b> <span class="muted mono">2872729 · 27e3725</span>
-<ul><li>Dry friction sticking near zero velocity biased J. Identification now uses only rows faster than <b>7.5 %</b> of the joint's top speed (<code>2872729</code>).</li><li>The ringing gate's floor is at least <b>half an encoder count</b> (<code>27e3725</code>).</li><li>Final: <b>{cases_pass} of {cases} cases pass and {adm_total} of {joints_total} joints are admissible on the truth.</b></li></ul></div>
+<ul><li>Dry friction sticking near zero velocity biased J. Identification now uses only rows faster than <b>7.5 %</b> of the joint's top speed (<code>2872729</code>).</li><li>The ringing gate's floor is at least <b>half an encoder count</b> (<code>27e3725</code>).</li><li>At a8: 25 of 26 cases pass and 78 of 78 joints are admissible on the truth.</li></ul></div>
+<div class="card"><b>Round 10 → amendment 3: no default relative gain range</b> <span class="muted mono">ef3e0ab · 29b4ee9 · 6c6c4a9 · 7a46660 · e629bb4 · e9ec001</span>
+<ul><li>The description's guard no longer defaults to 0.25-2x the as-found gains. Zach's rule, Nov 20: <b>no artificial guards</b>, so a cap cites a datasheet or a measured limit. The climb and the deploy are held by the analytic bounds and the live gates instead. A CAN 11-like pendulum (as-found ζ 0.24) now reaches <b>ζ 0.82</b>, where the old guard let it deliver nothing (<code>6882390</code>).</li>
+<li><b>a9 is 26 of 26, but its delivered gains are identical to a8's</b>: the 26th pass (five_bar seed 0 J2) is grid noise in the oracle's search, not a better tune. The tune did not move; the search did.</li>
+<li>The quickstart lever demo broke two of the tuner's own rules on the truth, and was fixed (<code>e629bb4</code>: the demo joints state their loop). The 0.95 kd aim is gone (<code>e9ec001</code>): the sweep lowers kd onto the chatter gate itself, not 5 % under it.</li>
+<li>Undo: <code>git revert 7a46660</code> (and the commits behind it).</li></ul></div>
+<div class="card"><b>Round 11 → amendment 4, and the gravity spring turned the lever and the five-bar red</b> <span class="muted mono">4f9ada0 (amendment) · 74adaaf · 0400d98</span>
+<ul><li><b>Amendment 4 (<code>4f9ada0</code>)</b>: the Envelope states its travel and speed (a bare <code>Envelope()</code> is refused), and the torque cap is the servo's datasheet limit. The old 1 N·m default silently capped any bigger servo at 1 N·m. The 26 cases' tune inputs are byte-identical to e9ec001's.</li>
+<li><b>Gravity's spring in the damping (<code>74adaaf</code>)</b> turned the lever and the five-bar red in a10 (23 of 26 even with amendment 2). Root cause: a straight-line friction fit through the Stribeck hump read <b>Coulomb +7.8 %</b> and <b>viscous −90 %</b>, so the lever's linear-range budget came out low. <b>Fix (<code>0400d98</code>)</b>: read the kinetic Coulomb above the hump. a11: 25 of 26; the lever's regret goes from 0.095 / 0.185 (change B alone) to 0.024 / 0.046 at a12. The measurements are on <a href="pidtuna-budget-gap-2026-11-21.html">the budget-gap page</a>.</li>
+<li>Two test scenarios were rebuilt so their premises hold under gravity's spring (<code>030ac4a</code>, tests only), and verify now bisects a pick refused for saturation alone even with no passing runner-up (<code>4788267</code>).</li></ul></div>
+<div class="card"><b>Round 12 → the held-load probe</b> <span class="muted mono">e7e3e03</span>
+<ul><li>The tune read gravity from the moving chain (<b>5.79 N·m</b>) where the oracle grades the held one (<b>5.29</b>). The probe holds the joint slowly at each end of the reach, approached from both sides, and reads <b>5.27</b>. five_bar J2 goes from <b>+0.160 to +0.017</b> against the true closed form.</li>
+<li><b>Closed-chain caveat:</b> J2 deployed with C1 tuned carries about <b>25 % more at the reach</b> than the ruler counts. The ruler grades J2 held alone; the open question is in Left.</li>
+<li>Final: <b>a12 passes all {cases} rows, acceptance 27 of 27, {adm_total} of {joints_total} joints admissible on the truth.</b></li></ul></div>
 </div>
 <h3>Round 9's effect on identification, finger joints (40 joints) and the rest</h3>
 <div class="table"><table><thead><tr><th></th><th>before (round 7)</th><th>after (round 9)</th></tr></thead><tbody>
 <tr><td>finger J error: median / p90 / worst</td><td>8.4 / 15.2 / 27.6 %</td><td class="good">5.1 / 8.4 / 9.3 %</td></tr>
 <tr><td>finger viscous error, p90</td><td>123 %</td><td class="good">2 %</td></tr>
-<tr><td>non-finger worst J error</td><td>11.5 %</td><td class="warn">21.3 % ({esc(non_finger_worst[0][0])} seed {non_finger_worst[0][1]} {esc(non_finger_worst[0][2])})</td></tr></tbody></table></div>
-<p class="muted">The non-finger J worsened on five_bar joint_j2; I have not isolated why (the 7.5 % filter leaves it fewer rows, which is the likely suspect). That joint is admissible on the truth in both seeds (see caveats 1 and 2).</p>
+<tr><td>non-finger worst J error</td><td>11.5 %</td><td class="warn">{100 * a8_worst[0]:.1f} % ({esc(a8_worst[1][0])} seed {a8_worst[1][1]} {esc(a8_worst[1][2])})</td></tr></tbody></table></div>
+<p class="muted">Measured at a8. The non-finger J worsened on five_bar joint_j2; the 7.5 % filter leaving it fewer rows is the likely suspect, and a12 still reads it 21 % high (caveat 2). That joint is admissible on the truth in both seeds.</p>
 </section>
 
 <section id="design"><h2>The design in one picture</h2>
@@ -454,12 +478,12 @@ The earlier a4 page said 26 of 26, and that was wrong in the way that matters: <
 </section>
 
 <section id="lever"><h2>The hardest case: the actuator on a lever</h2>
-<p>The lever held out longest (it failed in rounds 1–3). Gravity fills most of its torque headroom, so the linear-range bound is tight. Both descriptions pass in a8:</p>
+<p>The lever held out longest (it failed in rounds 1–3). Gravity fills most of its torque headroom, so the linear-range bound is tight. Both descriptions pass in a12 (a10, with gravity's spring alone, had both red):</p>
 <div class="cards">
 <div class="card"><div class="k">seed 0 (description inertia {lever0["inertia_ratio"]:.2f}× the truth)</div><div class="v">{pct(lever0["closed_form_error"]["kp"])} / {pct(lever0["closed_form_error"]["kd"])}</div><div class="k">kp / kd vs closed form · regret <b>{lever0["regret"]:.3f}</b></div></div>
 <div class="card"><div class="k">seed 1 (description inertia {lever1["inertia_ratio"]:.2f}× the truth)</div><div class="v warn">{pct(lever1["closed_form_error"]["kp"])} / {pct(lever1["closed_form_error"]["kd"])}</div><div class="k">kp / kd vs closed form · regret <b class="warn">{lever1["regret"]:.3f}</b> (limit 0.15)</div></div>
 </div>
-<p class="muted">The charts below are lifted unchanged from each a8 case's own tuning-log page, so they show the actual run.</p>
+<p class="muted">The charts below are lifted unchanged from each a12 case's own tuning-log page, so they show the actual run.</p>
 <h3>Seed 0: refine (every candidate against the gates), verify on held-out tapes, and the oracle's search</h3>
 {charts["lever0_refine"]}
 {charts["lever0_verify"]}{charts["lever0_oracle"]}
@@ -472,31 +496,43 @@ The earlier a4 page said 26 of 26, and that was wrong in the way that matters: <
 {charts["rr_arm"]}
 </section>
 
-<section id="table"><h2>The full table: all {joints_total} joints (gallery a8)</h2>
+<section id="table"><h2>The full table: all {joints_total} joints (gallery a12)</h2>
 <p class="muted">Gains are shown at the joint output: rotary joints per <b>degree</b>, linear axes per <b>mm</b>. "Description J" is the inertia the wrong description gave, divided by the true inertia. The kp/kd-vs-closed-form column is graded only on the one-joint robots. "Cost vs closed form" is the tuned run's cost on the true plant over the closed form's, minus 1 (amendment 2 passes a multi-joint joint at ≤ +0.15). "Worst rule on the truth" is the delivered gains' tightest rule as value ÷ limit, which must be ≤ 1.05. "J / b error" is what identification got wrong. The verdict applies amendment 2. The lever rows are highlighted.</p>
 <div class="table"><table><thead><tr><th>robot</th><th>seed</th><th>joint</th><th>description J</th><th>tuned kp<br>kd</th><th>closed form kp<br>kd</th><th>vs closed form<br>kp / kd</th><th>regret</th><th>cost vs closed form</th><th>worst rule on the truth</th><th>J error<br>b error</th><th>verdict</th></tr></thead>
 <tbody>{"".join(rows_html)}</tbody></table></div>
 </section>
 
 <section id="caveats"><h2>Honest caveats</h2>
-<h3>1. The one failure: five_bar seed 0, joint_j2</h3>
-<p>Regret is <b>{fb0["regret"]:.3f}</b> against a 0.15 limit, and its cost is {fb0["tuned"]["cost"] / fb0["closed_form"]["cost"] - 1:+.3f} against the closed form's, so amendment 2's 15 % does not rescue it. The cause is known: <b>the tuner reads gravity over the reach as 5.84 N·m where the truth holds 5.27</b>, so its linear-range budget is 13 % conservative and kp lands {pct(fb0["closed_form_error"]["kp"])} / kd {pct(fb0["closed_form_error"]["kd"])} below the closed form. Seed 1 ({pct(fb1["closed_form_error"]["kp"])} kp) passes at regret {fb1["regret"]:.3f}. The gains are admissible on the truth; the shortfall is performance left on the table, not safety.</p>
-<h3>2. Non-finger J got worse in round 9</h3>
-<p>Worst J error across non-finger joints went from 11.5 % to {100 * non_finger_worst[1]:.1f} %, on {esc(non_finger_worst[0][0])} seed {non_finger_worst[0][1]} {esc(non_finger_worst[0][2])}. It is five_bar's joint_j2, the same joint as the failing case, on its other seed; that seed still passes.</p>
-<h3>3. The 100 Hz logging is a limit, not a fix</h3>
-<p>The 1 kHz experiment (branch <code>exp/finger-1khz</code>, not merged) corrected the viscous error but not J, so the logging stays at 100 Hz and the finger J error of 5.1 / 8.4 / 9.3 % (median / p90 / worst) is what the speed-share rule can reach.</p>
-<h3>4. Stored pass flags and the acceptance test disagree on three rows</h3>
-<p>The a8 <code>results.json</code> flags three joints FAIL (two hand_6 fingers and five_bar joint_j2). The acceptance test applies amendment 2 and passes the two hand_6 cases, which this page follows. If amendment 2 is reverted, those two cases return to FAIL and the count is 23 of 26.</p>
+<h3>1. The closed-chain ruler counts J2 held alone</h3>
+<p>The five_bar's J2 is graded with its partner held. <b>Deployed with C1 tuned, J2 carries about 25 % more at the reach than the ruler counts.</b> The held-load probe reads 5.27 N·m where the oracle holds 5.29, so the tune and the ruler now agree, but both describe J2 alone. Whether the ruler should hold the closed chain's coupled load is open, and I kept the ruler unchanged rather than amend it (see Decided for you). Seed 0 J2 is {pct(fb0["closed_form_error"]["kp"])} kp / {pct(fb0["closed_form_error"]["kd"])} kd against the closed form at regret {fb0["regret"]:.3f}.</p>
+<h3>2. Non-finger J is still 21 % high on five_bar seed 1 J2</h3>
+<p>Worst J error across non-finger joints is {100 * non_finger_worst[1]:.1f} % on {esc(non_finger_worst[0][0])} seed {non_finger_worst[0][1]} {esc(non_finger_worst[0][2])} (it was 11.5 % before round 9). That seed passes (regret {fb1["regret"]:.3f}), and the gains are admissible.</p>
+<h3>3. a9's 26 of 26 is not a better tune</h3>
+<p>a9 and a8 deliver identical gains. The one row that changed (five_bar seed 0 J2) moved because the oracle's grid search landed on a different point. The honest gain from rounds 10 to 12 is the lever and the five-bar at round 12, and the pendulum that now delivers (ζ 0.24 to 0.82).</p>
+<h3>4. Stored pass flags and the acceptance test disagree on four cases</h3>
+<p>a12's <code>results.json</code> flags five joints FAIL (hand_2 f1_j0 seed 0, hand_2 f0_j0 and f1_j0 seed 1, hand_6 f0_j1 seed 0, hand_6 f1_j1 seed 1), so {stored_pass} of {cases} cases on the stored flags. The acceptance test applies amendment 2 and passes them, as this page does. If amendment 2 is reverted, those four cases return to FAIL.</p>
 <h3>5. The verify bisection selects on the held-out tapes</h3>
-<p>Verify bisects wn down when held-out tapes refuse the pick for saturating, so that one saturation check passes by selection and is no longer independent (<code>99ef82c</code>). A clean fix would hold out a third tape set.</p>
-<h3>6. The structural-mode measurement only fires on a synthetic case</h3>
-<p>On the simulated conveyor the closed-loop chirp is inconclusive, so the cap falls back to the <b>datasheet's 18.8 Hz</b>.</p>
-<h3>7. Nothing has run on hardware with v2</h3>
-<p>Every number here comes from a simulator. {esc(CONTEXT['stack'])} still runs <code>{esc(CONTEXT['old_tuner'])}</code>, the old in-tree tuner.</p>
+<p>Verify bisects wn down when held-out tapes refuse the pick for saturating, so that one saturation check passes by selection and is no longer independent (<code>99ef82c</code>, <code>4788267</code>). A clean fix would hold out a third tape set.</p>
+<h3>6. Uncited fractions in the tape planner</h3>
+<p>The tapes still use <b>0.8 of the stated travel and speed</b> and an <b>80 % torque-cap easing</b>, and neither cites a source. They are not caps on the gains, but amendment 3's rule (cite a datasheet, a measurement or his words) applies to them too.</p>
+<h3>7. The structural-mode measurement only fires on a synthetic case</h3>
+<p>On the simulated conveyor the closed-loop chirp is inconclusive, so the cap falls back to the <b>datasheet's 18.8 Hz</b>. sim2real's preflight now follows pidtuna's rule for the structural mode (decided for you below).</p>
+<h3>8. Nothing has run on hardware with v2, and 100 Hz logging is a limit</h3>
+<p>Every number here comes from a simulator. {esc(CONTEXT['stack'])} still runs <code>{esc(CONTEXT['old_tuner'])}</code>, the old in-tree tuner, which has the 0.25 to 2x guard. The 1 kHz experiment (<code>exp/finger-1khz</code>, not merged) fixed the viscous error but not J, so logging stays at 100 Hz (finger J 5.1 / 8.4 / 9.3 %, median / p90 / worst).</p>
+</section>
+
+<section id="bench"><h2>sim2real's repair, and the CAN 11 kd bench</h2>
+<p><b>The guard change broke sim2real's preflight.</b> It was repaired at <code>e164cf5</code> → <code>4fa083a</code> → <code>bfcaadb</code> (pushed): gains are checked against pidtuna's <b>analytic bounds</b> rather than a gain-scale range, and the preflight reads pidtuna's Envelope as amendment 4 states it. The UR wrist and CAN 11 pass 4 of 4.</p>
+<p><b>The CAN 11 kd bench is prepared and waiting on rack power.</b> It runs three damping plans on the real pendulum, kd ×1, ×3 and ×4.5, 9 steps each. It was proved on the twin first (cloud run <code>d16510426</code>, <code>37d008eda</code>, bam_ws <code>claude/can11-kd-bench</code>), and it starts itself as <code>pidtuna-kdbench-autorun</code>. The announcement fails closed (CAN 11 moves only after a peer confirmed it got the start time) and a foreign HOLD_RACK is a stop (bam_ws <code>6e370da3a</code>).</p>
+<div class="table"><table><thead><tr><th>kd plan</th><th>twin ζ (predicted)</th><th>twin peak torque</th><th>reading</th></tr></thead><tbody>
+<tr><td>×1 (as found)</td><td>0.24</td><td>3.14 N·m</td><td>under-damped: the case amendment 3 was written for</td></tr>
+<tr><td>×3</td><td>0.70</td><td>3.86 N·m</td><td>inside the damping band</td></tr>
+<tr><td>×4.5</td><td>1.04</td><td>4.00 N·m</td><td>just over-damped; the top of the range</td></tr></tbody></table></div>
+<p class="muted">Peak torques are the twin proof's board values against a cap of 11.93 N·m; chatter projections of 49.4 / 51.5 / 54.4 mN·m sit under the 74.1 guard, and no limiter rows fired. These are twin predictions. The real rack has not run them: its 24 V supply is dead (see Needs Zach).</p>
 </section>
 
 <section id="site"><h2>The website preview</h2>
-<p>The preview of the project website at <code>{esc(WEBSITE)}</code> shows the gallery and runs the v2 tuner in the browser. The captures below were taken on 2026-11-19 with headless Chromium at 1440 × 900 and show the tuner as it was then; they are not re-captured for a8.</p>
+<p>The preview of the project website at <code>{esc(WEBSITE)}</code> shows the gallery and runs the v2 tuner in the browser. The captures below were taken on 2026-11-19 with headless Chromium at 1440 × 900 and show the tuner as it was then; they are not re-captured for a12.</p>
 {hero}
 <div class="two">{shot("landing.png", "Landing page")}{shot("how-it-works.png", "/how-it-works: the top of the page")}</div>
 {shot("how-it-works-figure.png", "/how-it-works: figures read off the v2 tuner's own run and log")}
@@ -508,34 +544,40 @@ The earlier a4 page said 26 of 26, and that was wrong in the way that matters: <
 <section id="decide" class="decide"><h2>What next</h2>
 <h3 class="good">Done and proved</h3>
 <ul>
-<li><b>{cases_pass} of {cases} cases pass and {adm_total} of {joints_total} joints are admissible on the truth</b> at <code>27e3725</code> (the table above and <code>reports/oracle-gallery-a8/</code>; the per-case gate is <code>gated.log</code> in that folder).</li>
-<li>The suites pass: 173 tests, plus 60 arm and hand tests with 1 xfail.</li>
-<li>The test file <code>tests/test_acceptance_oracle.py</code> has two commits: <code>c631ded</code> (added) and <code>83e64eb</code> (amendment 2, the 15 % clause: 11 lines added, 3 removed). No other edit.</li>
+<li><b>Gallery a12 at <code>e7e3e03</code>: all {cases} rows pass, acceptance 27 of 27, {adm_total} of {joints_total} joints admissible on the truth</b> (the table above, <code>reports/oracle-gallery-a12/</code>, per-case gate in its <code>gated.log</code>). The comparison against a9 is in that folder's <code>compare.md</code>, and the budget measurements are on <a href="pidtuna-budget-gap-2026-11-21.html">their own page</a>.</li>
+<li>The test file <code>tests/test_acceptance_oracle.py</code> has two commits: <code>c631ded</code> (added) and <code>83e64eb</code> (amendment 2). Amendments 3 and 4 did not touch it.</li>
+<li>sim2real's preflight is repaired and pushed (<code>bfcaadb</code>); the UR wrist and CAN 11 pass 4 of 4.</li>
+<li>The CAN 11 kd bench is twin-proved and armed (above).</li>
 </ul>
 <h3>Decided for you</h3>
 <ul>
-<li><b>Amendment 2:</b> a multi-joint joint also passes within 15 % of the closed form's cost on the true plant (an autopicked default). <span class="undo">Undo: <code>git revert 83e64eb</code>; two hand_6 cases then fail (23 of 26).</span></li>
-<li><b>The inertia interval:</b> a pooled J outside its tapes becomes an interval, opened only past a 5 % gap to the tapes' own fits. <span class="undo">Undo: <code>git revert 3be53b5</code>.</span></li>
-<li><b>The 7.5 % speed share:</b> identification uses only rows faster than 7.5 % of the joint's top speed. <span class="undo">Undo: <code>git revert 2872729</code>; finger J error returns to 8.4 / 15.2 / 27.6 %.</span></li>
-<li><b>The half-count ringing floor:</b> the ringing gate's floor is at least half an encoder count. <span class="undo">Undo: <code>git revert 27e3725</code>.</span></li>
-<li><b>Keeping 100 Hz telemetry:</b> the 1 kHz experiment fixed viscous error but not J. <span class="undo">Undo: merge <code>exp/finger-1khz</code> (not merged).</span></li>
+<li><b>Amendment 2:</b> a multi-joint joint also passes within 15 % of the closed form's cost on the true plant. <span class="undo">Undo: <code>git revert 83e64eb</code>; four cases then fail (22 of 26).</span></li>
+<li><b>Amendment 3:</b> no default relative gain range. <span class="undo">Undo: <code>git revert 7a46660</code>.</span></li>
+<li><b>Amendment 4:</b> the Envelope states travel and speed, the torque cap is the datasheet limit. <span class="undo">Undo: <code>git revert 4f9ada0</code>.</span></li>
+<li><b>Gravity's spring in the damping:</b> <span class="undo">Undo: <code>git revert 74adaaf</code> (the kinetic Coulomb read, <code>0400d98</code>, then reverts with it).</span></li>
+<li><b>The held-load probe:</b> <span class="undo">Undo: <code>git revert e7e3e03</code>; five_bar J2 returns to +0.160.</span></li>
+<li><b>Structural mode in sim2real's preflight follows pidtuna's rule.</b> <span class="undo">Undo: <code>git revert bfcaadb</code> in sim2real (local; the repair itself is pushed).</span></li>
+<li><b>The ruler stays as it is</b> instead of being amended for the closed chain. <span class="undo">Undo: amend the oracle's J2 case to hold the coupled load; that edit is Zach's to name.</span></li>
+<li><b>The inertia interval, the 7.5 % speed share, the half-count ringing floor, 100 Hz telemetry</b> (from rounds 7 to 9). <span class="undo">Undo: <code>git revert 3be53b5</code> / <code>2872729</code> / <code>27e3725</code>; merge <code>exp/finger-1khz</code> for 1 kHz.</span></li>
 </ul>
 <h3>Left</h3>
 <ul>
-<li><b>five_bar joint_j2:</b> measure the load over the reach instead of reading it from the description (5.84 vs 5.27 N·m). Next, not blocked.</li>
-<li><b>Move {esc(CONTEXT['stack'])} onto pidtuna.</b> A barrier change that has to land alone: {esc(CONTEXT['dependents'])} list <code>{esc(CONTEXT['old_tuner'])}</code> as a dependency. Next, not blocked.</li>
-<li><b>The first real pendulum tune with v2</b>, with a feed-forward passed in. Next; needs the rig.</li>
-<li><b>Website fixes</b> (degrees on /simulator/, the landing legend's contrast) and a re-capture of the preview media on a8.</li>
+<li><b>Move bam_ws onto pidtuna.</b> Its own <code>bam_pid_tunning</code> still has the 0.25 to 2x guard. A barrier change that has to land alone: {esc(CONTEXT['dependents'])} list <code>{esc(CONTEXT['old_tuner'])}</code> as a dependency. Next, not blocked.</li>
+<li><b>The first real pendulum tune</b>, after the kd bench. Blocked on rack power.</li>
+<li><b>The closed-chain ruler question:</b> should J2 be graded with C1 tuned and carrying its share (about 25 % more at the reach)? Next, needs a decision on the ruler.</li>
+<li><b>The uncited tape fractions:</b> 0.8 of travel and speed, 80 % cap easing. Next, not blocked.</li>
+<li><b>Website fixes</b> (degrees on /simulator/, the landing legend's contrast) and a re-capture of the preview media on a12.</li>
 </ul>
-<h3 class="warn">Needs the owner</h3>
-<ul><li><b>The first push of pidtuna.</b> It makes the repo public, and nothing undoes that. <b>Recommendation: push now.</b> The only open FAIL is a conservative one (admissible, 0.002 over the limit), and nothing in this page blocks a public v2; the README should say that multi-joint robots are graded with amendment 2.</li></ul>
+<h3 class="warn">Needs Zach</h3>
+<ul><li><b>The first push of pidtuna.</b> It makes the repo public, and nothing undoes that. <b>Recommendation: push</b> once you have read this page. Everything on it is proved; the README should say that multi-joint robots are graded with amendment 2. Main is <code>{esc(head)}</code>, local only.</li>
+<li><b>The rack's dead 24 V supply.</b> It blocks the CAN 11 kd bench and with it the first real tune. Hardware; recommendation: replace the supply, and the autorun starts the bench by itself once the rack reads READY.</li></ul>
 <h3>Deliberately not done</h3>
-<ul><li>No push, no change to {esc(CONTEXT['stack'])}, no edit to any gallery or to the test, no merge of <code>exp/finger-1khz</code>. No audit was run, because none was asked for.</li></ul>
+<ul><li>No push, no change to {esc(CONTEXT['stack'])}, no edit to any gallery or to the test, no merge of <code>exp/finger-1khz</code>, no amendment of the ruler. No audit was run, because none was asked for.</li></ul>
 </section>
 
 <section><h2>Commits since the 0.1.0 release</h2>
 <details><summary>{len(log_lines)} commits on pidtuna main</summary><div class="table"><table><tbody>{commits_html}</tbody></table></div></details>
-<p class="muted">Sources: <code>docs/CONTRACT.md</code>; <code>reports/oracle-gallery-{{final,a2,a3,a4,a5,a6,a7,a8,exp-1khz}}/results.json</code>; a8's <code>table.md</code> and <code>gated.log</code>; each case's <code>report.html</code> (charts embedded unchanged); <code>git log</code>. Rebuild with <code>taskset -c 2-5,16,17 nice -n 19 python3 {esc(ROOT)}/docs/build_report.py</code>.</p>
+<p class="muted">Sources: <code>docs/CONTRACT.md</code>; <code>reports/oracle-gallery-{{final,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,exp-1khz}}/results.json</code>; a9 to a12's <code>table.md</code> and <code>compare.md</code>, a12's <code>gated.log</code>; each case's <code>report.html</code> (charts embedded unchanged); <code>git log</code>. Rebuild with <code>taskset -c 2-5,16,17 nice -n 19 python3 {esc(ROOT)}/docs/build_report.py</code>.</p>
 </section>
 </main></body></html>
 """
