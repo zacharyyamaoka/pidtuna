@@ -352,8 +352,11 @@ def tune_arm(
     results: dict[str, Tuning] = {}
     for servo in reversed(arm.joints):
         log(f"== {arm.name}: joint {servo.name} (others hold home under their current gains)")
+        # WHY the held-load probe holds the joint with the rest of the arm as found (five_bar J2): in a closed chain the joints share the load,
+        # and J2 holds 6.60 N.m at the reach end with C1 under its tuned gains and feed-forward, 5.27 with C1 as found - the arm as described,
+        # what it runs now, and the configuration the oracle grades a closed chain's linear range in (ArmSim.true_held_gravity)
         result = tune(servo, arm_plant.joint(servo.name, holds=controllers), objectives.get(servo.name, objective), feedforward=ff[servo.name], log=log,
-                      seed=(seeds or {}).get(servo.name), record=record, oracle=False)  # fmt: skip
+                      seed=(seeds or {}).get(servo.name), record=record, oracle=False, held_plant=arm_plant.joint(servo.name, holds={}))  # fmt: skip
         results[servo.name] = result
         # WHY the as-found controller itself when the gains came back unchanged: the check tells a changed joint from a kept one by
         # comparing controllers, label and all

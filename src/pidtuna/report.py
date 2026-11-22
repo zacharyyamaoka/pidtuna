@@ -327,6 +327,24 @@ def _joint_section(log: TuningLog, joint: str, events: list[TuningEvent], axis: 
         if delay is not None:
             out.append(f'<p class="muted">{_e(units.text(delay.label))}</p>')
 
+    # 1b the held-load probe (tune.held_load)
+    held_runs = [event for event in events if event.stage == "hold" and event.kind == "run"]
+    held_load = next((event for event in events if event.stage == "hold" and event.kind == "load"), None)
+    if held_runs or held_load is not None:
+        out.append("<h3>1b · Held load at the reach: each end held from below and from above, slowly</h3>")
+        rows = []
+        for event in held_runs:
+            for end in event.data.get("ends") or []:
+                holds = end.get("holds") or []
+                target = end.get("target", math.nan)
+                where = f"{1e3 * target:+.4g} mm" if units.linear else f"{math.degrees(target):+.4g}°"
+                rows.append(([_e(f"{where} from the origin"), *[_e(_fmt(hold.get("torque_nm"))) for hold in holds[:2]],
+                              _e(_fmt(end.get("load_nm")))], ""))
+        if rows:
+            out.append(_table(["end of the reach", "held, approached from inside", "held, approached from outside", "load (their mean)"], rows))
+        if held_load is not None:
+            out.append(f'<p class="muted">{_e(units.text(held_load.label))}</p>')
+
     # 2 sweep
     rungs = [event for event in events if event.stage == "sweep" and event.kind == "rung"]
     limit = next((event for event in events if event.stage == "sweep" and event.kind == "limit"), None)

@@ -32,10 +32,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from typing import Any
 
+import numpy as np
+
 from . import gains as gainlib
 from . import tapes
-from .analytic import TAPE_REACH, LoopModel, limits, linear_range_budget, linear_range_wn, max_bandwidth
-from .identify import calibrate_delay, gravity_from_passes, identify, inertia_interval, kinetic_friction
+from .analytic import TAPE_REACH, LoopModel, gravity_over_reach, limits, linear_range_budget, linear_range_wn, max_bandwidth
+from .identify import MEASURED_GRAVITY_NOISE, calibrate_delay, gravity_from_passes, identify, inertia_interval, kinetic_friction
 from .identify import structural_mode as identify_mode
 from .log import Observer, TuningLog
 from .plant import run_many
@@ -82,6 +84,10 @@ SATURATION_BISECT_STEPS = 4  # verify's halvings (in log wn) between a passing r
 RUNNER_UP_STEP = 1.1  # each of verify's runners-up sits at least this much softer in wn than the one before (the pick first)
 RUNNERS_UP = 2
 KD_CAP_TRIES = 3  # a chatter-only rung may hold kd (then lower it by the excess) this many times before the climb stops there
+# The held-load probe (``held_load``): new motion on a real joint goes slow first, so its moves stay at this share of the stated top speed
+HELD_PROBE_SPEED_SHARE = 0.1
+HELD_PROBE_HOLD_S = 1.5  # each hold; its last HELD_PROBE_SETTLE_S are averaged
+HELD_PROBE_SETTLE_S = 0.7
 
 Log = Callable[[str], None]
 
@@ -409,6 +415,63 @@ def bisect_gap(admissible: Callable[[float], bool], low: float, high: float, ste
     return low, high
 
 
+def held_probe_tapes(servo: Servo) -> list[Tape]:
+    """The held-load probe's tapes, one per end of the reach (TAPE_REACH x travel either side of the origin): from the origin to just
+    inside the end and onto it, hold; out past it (no further than 0.99 of the stated travel) and back onto it, hold; home. Every move
+    at HELD_PROBE_SPEED_SHARE of the stated top speed, so each end is reached once from each side, slowly - the oracle's own method
+    (``ArmSim.true_held_gravity``: its offset, 5 % of the reach + 5 mrad, and its travel edge)."""
+
+    envelope = servo.envelope
+    reach, edge = TAPE_REACH * envelope.travel_rad, 0.99 * envelope.travel_rad
+    step, speed = 0.05 * reach + 0.005, HELD_PROBE_SPEED_SHARE * envelope.max_speed_rad_s
+    out = []
+    for end in (-reach, reach):
+        side = math.copysign(1.0, end)
+        legs, previous = [], 0.0
+        for target, dwell in ((end - side * step, 0.3), (end, HELD_PROBE_HOLD_S), (side * min(abs(end) + step, edge), 0.3), (end, HELD_PROBE_HOLD_S), (0.0, 0.3)):
+            target = round(target, 6)
+            legs.append((target, tapes._move_s(target - previous, speed), dwell))
+            previous = target
+        out.append(Tape(f"held load {'low' if end < 0 else 'high'} end", "waypoints", legs=tuple(legs), motion_class="hold"))
+    return out
+
+
+def held_load(plant: Plant, servo: Servo, model: PlantModel, controller: Controller, *, spring_origin: float | None = None) -> dict[str, Any]:
+    """What the joint HOLDS at each end of the reach, approached from below and from above (the mean of the two settled torques: friction
+    cancels), under ``controller``'s gains and feed-forward - the load the oracle grades a closed chain's linear range by.
+
+    Returns ``played`` (False: nothing moved, ``why`` says so), ``ends`` (per end: its target, the two holds' torques and positions, the
+    load) and ``tapes`` / ``traces``. Not played when the joint could not follow a probe tape on 80 % of its cap (``tapes.within_torque``
+    would ease it, pulling a hold off the end: the probe could not measure what it is for). A spring term the model carries on a linear
+    axis is taken off each hold (the rule's load is the axis's own constant force)."""
+
+    probe = held_probe_tapes(servo)
+    eased = [tape.name for tape in probe if tapes.within_torque(tape, servo, model) != tape]
+    if eased:
+        return {"played": False, "why": f"eased: the joint could not hold {', '.join(eased)} inside 80 % of its cap on the model", "ends": [], "tapes": probe, "traces": []}
+    traces = run_many(plant, [(tape, controller) for tape in probe])
+    ends = []
+    for tape, trace in zip(probe, traces):
+        if not trace.complete:
+            return {"played": True, "why": f"{tape.name} did not finish ({trace.reason})", "ends": ends, "tapes": probe, "traces": traces}
+        window, start, holds = trace.window(), 0.0, []
+        t = window.t - window.t[0]
+        for target, move_s, dwell_s in tapes.legs_of(tape):
+            start += move_s
+            if dwell_s >= HELD_PROBE_HOLD_S - 1e-9:
+                settled = (t >= start + dwell_s - HELD_PROBE_SETTLE_S) & (t < start + dwell_s - 0.02)
+                torque, position = float(np.mean(window.tau_nm[settled])), float(np.mean(window.q[settled]))
+                if spring_origin is not None:
+                    torque -= model.stiffness_nm_rad * (position - spring_origin)
+                holds.append({"target": target, "torque_nm": torque, "q": position})
+            start += dwell_s
+        # the two holds differ by the friction each was left carrying; the mean cancels it only as far as they carried the same, so half
+        # their difference bounds what friction can have left in the load
+        ends.append({"target": holds[0]["target"], "holds": holds, "load_nm": abs(0.5 * (holds[0]["torque_nm"] + holds[1]["torque_nm"])),
+                     "friction_bound_nm": 0.5 * abs(holds[0]["torque_nm"] - holds[1]["torque_nm"])})
+    return {"played": True, "why": "", "ends": ends, "tapes": probe, "traces": traces}
+
+
 def tune(
     servo: Servo,
     plant: Plant,
@@ -421,6 +484,7 @@ def tune(
     held_out_seed: int = 1,
     record: TuningLog | None = None,
     oracle: bool = True,
+    held_plant: Plant | None = None,
 ) -> Tuning:
     """Tune one joint's kp and kd under a feed-forward held fixed.
 
@@ -428,7 +492,8 @@ def tune(
     the description states one), None (none) or a ``Feedforward`` (a nominal or tuned model's). ``seed``: PD starting gains
     (``analytic.analytic_controller``'s closed form from the robot model) - the sweep starts at its bandwidth and the search tries it;
     the before/after stays against the as-found gains. ``observer`` sees every event as it happens; ``record`` appends to an existing
-    log instead (``tune_arm``'s). ``oracle``: fill ``Tuning.ideal`` when the plant knows its truth (a sim).
+    log instead (``tune_arm``'s). ``oracle``: fill ``Tuning.ideal`` when the plant knows its truth (a sim). ``held_plant``: where the
+    held-load probe holds the joint (default ``plant``); ``tune_arm`` passes the joint with the rest of the arm as found.
     """
 
     objective = objective or Objective()
@@ -581,6 +646,20 @@ def tune(
                 f"{model.coulomb_nm:.4g} / {model.viscous_nm_s_rad:.3g})")
             model = kinetic
             model_event("kinetic friction read above a Stribeck hump")
+    # WHY a held-load probe (five_bar J2 under its first description): the passes read a closed chain's gravity while it moves - 3.87 N.m at
+    # home where the true chain holds 3.16 statically - and the fit carried past the bins read 5.785 N.m at the reach end, where the chain
+    # holds 5.29; the linear-range budget read 1257 N.m/rad against the truth's 1437. Held at each end from both sides, as the oracle grades
+    # it, J2 reads 5.282. The analytic seed's gains where the caller gives one (as found sags a closed chain off its target: 5.12), else the
+    # ones identification ran at; its own stage in the log
+    probe_gains = seed if seed is not None else ident_gains
+    held = held_load(held_plant if held_plant is not None else plant, servo, model, Controller(probe_gains, ff, label="held load probe"),
+                     spring_origin=spring.get("spring_origin"))  # fmt: skip
+    if held["played"]:
+        record.record("hold", name, "run", "held load at the ends of the reach, from below and from above", gains=probe_gains, tapes=held["tapes"],
+                      traces=held["traces"], data={"ends": held["ends"], "why": held["why"], "speed_share": HELD_PROBE_SPEED_SHARE})  # fmt: skip
+        if held["ends"]:
+            ends_text = ", ".join(f"{end['load_nm']:.4g} at {end['target']:+.4g}" for end in held["ends"])
+            log(f"  held load: {ends_text}" + (f" ({held['why']})" if held["why"] else ""))
     structural_hz, structural_source = None, None
     if servo.structural_hz:
         # WHY measure the mode (round 3, the conveyor): the sim's motor-side friction hid the belt's 17.4 Hz mode from every hold the sweep
@@ -646,12 +725,42 @@ def tune(
     # where a 1 %-of-travel error saturates, and 2.8 % of its held-out rows did
     origin = servo.envelope.origin_rad or 0.0
     load = model.gravity_cos_nm if model.linear else model.gravity_sin_nm * math.sin(origin) + model.gravity_cos_nm * math.cos(origin)
+    reach_span = TAPE_REACH * servo.envelope.travel_rad
+    passes_load = gravity_over_reach(model, origin, reach_span)
+    held_reach, held_why = None, held["why"]
+    if held["played"] and len(held["ends"]) == 2 and not held["why"]:
+        heaviest = max(held["ends"], key=lambda end: end["load_nm"])
+        measured, bound = heaviest["load_nm"], heaviest["friction_bound_nm"]
+        at_ends = max(abs(gravity_over_reach(replace(model, gravity_reach_nm=None), origin + end["target"], 0.0)) for end in held["ends"])
+        interior = gravity_over_reach(replace(model, gravity_reach_nm=None), origin, reach_span) > at_ends * (1.0 + 1e-3)
+        if interior:
+            held_why = "the model's load peaks inside the reach, where the probe did not hold; the passes' load stands"
+        elif abs(measured - passes_load) <= max(MEASURED_GRAVITY_NOISE * passes_load, bound):
+            # WHY a band, not a replacement everywhere (mass_spring, the conveyor, crab_claw against their truths): where the holds stick
+            # inside a wide friction band, one approach can leave more friction in its hold than the other, and the mean read 0.8 N where
+            # the axis carries no constant force at all, and 4 N against the conveyor's 0.8. The held load overrides the passes only past
+            # what friction can have left in it (half the two holds' difference) and past the passes' own 2 % (MEASURED_GRAVITY_NOISE)
+            held_why = (f"within what friction can leave in a held mean ({bound:.3g} N.m) or {MEASURED_GRAVITY_NOISE:.0%} of the passes' load; "
+                        "the passes' load stands")
+        else:
+            held_reach = measured
+            held_why = "the load over the reach is what the joint holds there"
+    elif held["played"] and not held_why:
+        held_why = "the probe did not hold both ends"
+    if held["played"] or held_why:
+        held_max = max((end["load_nm"] for end in held["ends"]), default=None)
+        words = (f"held load over the reach {held_max:.4g} N.m against the passes' {passes_load:.4g} N.m: {held_why}" if held_max is not None
+                 else f"held load not measured ({held_why}); the passes' load over the reach ({passes_load:.4g} N.m) stands")
+        log(f"  {words}")
+        record.record("hold", name, "load", words, data={"used": held_reach is not None, "held_nm": held_max, "passes_nm": passes_load, "why": held_why})
+    # WHY the load by the gravity it is given, not the model's over the reach, once the probe has measured it: the linear-range rule
+    # (analytic.linear_range_budget) reads a stated load when the loop gives no working point
+    reach_loop = {"gravity_load_nm": held_reach, "origin_rad": None} if held_reach is not None else {"gravity_load_nm": load, "origin_rad": origin}
     # the datasheet's dead band (identification cannot see it), wherever the description states it: its model or its loop
     backlash = max(servo.priors.backlash_rad if servo.priors is not None else 0.0, getattr(servo.loop, "backlash_rad", 0.0) if servo.loop is not None else 0.0)
-    kp_linear = linear_range_budget(model, LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin,
-                                                 backlash_rad=backlash))  # fmt: skip
-    wn_linear = linear_range_wn(model, LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin,
-                                                 backlash_rad=backlash), objective.damping_ratio) if 0 < kp_linear < math.inf else math.inf  # fmt: skip
+    kp_linear = linear_range_budget(model, LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, backlash_rad=backlash, **reach_loop))
+    wn_linear = linear_range_wn(model, LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, backlash_rad=backlash, **reach_loop),
+                                objective.damping_ratio) if 0 < kp_linear < math.inf else math.inf  # fmt: skip
     wn_structural = 2 * math.pi * structural_hz / 3.0 if structural_hz else math.inf  # the analytic stage's rule: a third of the first structural mode
     # WHY every analytic bound on the identified model and the board's stated loop (the simulated hands): with only the sweep and the linear
     # range, fingers whose sweep never rang came back at 2-6x under the objective's gain margin and 2-3x past one encoder count's share of
@@ -659,15 +768,15 @@ def tune(
     # and the search hold (gain margin with the loop's delay, current loop and filter; one encoder count; the structural mode; the linear
     # range), on what the tune identified; the board's configuration is stated, not identified (``Servo.loop``)
     stated_loop = None if servo.loop is None else replace(
-        servo.loop, torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin, backlash_rad=backlash,
+        servo.loop, torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, backlash_rad=backlash, **reach_loop,
         velocity_noise_rad_s=0.0, structural_hz=structural_hz or 0.0, min_damping=objective.damping_band[0])  # fmt: skip
     # WHY the bounds a description states without its loop are held on every candidate too (``pidtuna sim lever`` before its loop was stated):
     # the linear range was held only as one bandwidth ceiling placed at the stated damping, so the band's top at that bandwidth (zeta 0.95,
     # kp + kd wn 130 against a budget of 116 on the identified model) went unchecked and only the saturation gate refused it. The linear
     # range (the identified load, the cap, the travel, a stated dead band) and the structural mode need no loop; the gain margin and one
     # encoder count need the board's configured delay, current loop, filter, rate and encoder, so without a stated loop they are not applied
-    bounds_loop = stated_loop if stated_loop is not None else LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, gravity_load_nm=load, origin_rad=origin,
-                                                                     backlash_rad=backlash, structural_hz=structural_hz or 0.0)  # fmt: skip
+    bounds_loop = stated_loop if stated_loop is not None else LoopModel(torque_cap_nm=torque_cap, travel=servo.envelope.travel_rad, backlash_rad=backlash,
+                                                                     structural_hz=structural_hz or 0.0, **reach_loop)  # fmt: skip
     unstated_rules = () if stated_loop is not None else ("gain margin", "quantization")
     if stated_loop is None:
         unapplied = ("No loop stated (the servo's loop is None), so the stability bounds were not applied: the gain margin with the loop's delay, "
@@ -1085,6 +1194,7 @@ def plan_seconds(servo: Servo, objective: Objective | None = None) -> dict[str, 
     gains_count = 5 * 3  # wn levels (as found, 0.6 / 0.8 / 1.0 of the ceiling, the seed's) x three dampings
     return {
         "identify": sum(tapes.duration_s(tape) for tape in tapes.identification(servo)),
+        "hold": sum(tapes.duration_s(tape) for tape in held_probe_tapes(servo)),
         "sweep (worst case)": SWEEP_MAX_RUNGS * tapes.duration_s(tapes.steps(servo)),
         "refine": objective.repeats * evaluation * (1 + 1 + gains_count),
         "verify": objective.repeats * evaluation * 3,
