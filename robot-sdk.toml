@@ -1,0 +1,16 @@
+# robot-sdk declaration: what this package is, where to read more, and the shared types its public API takes
+# (consumes) and gives (produces). Checked against the code by robot_sdk's `python -m tools.sdk_graph check`
+# (docs/graph-schema.md and the Linter page on robotsdk.dev).
+schema = "robot-sdk-declaration/1"
+role = "library"
+layer = "leaf"
+one_line = "A robot description in, tuned joint PD gains out: an analytic start from the model, then measured tuning on the robot"
+summary = "pidtuna owns only the feedback terms. It starts from the model (inertia, damping, the configured loop), identifies the joint, raises the bandwidth until it rings, searches (wn, zeta) on the acceptance gates, and proves the pick on motion it was not chosen on. The feed-forward is an input held fixed, so before and after differ only in kp and kd. Out come Gains (ki 0), before/after scores and a tuning log; it never writes a board."
+use_when = "Tuning joint position/velocity gains for an arm or a servo, from a model or on the robot; checking that a gain change helps on motion it was not tuned on."
+
+[links]
+github = "https://github.com/zacharyyamaoka/pidtuna"
+pypi = "https://pypi.org/project/pidtuna/"
+site = "https://pidtuna.com"
+
+# Takes and gives its own plain data (Gains, a Plant protocol, tuning logs); no robot_msgs type is on a public signature yet.
